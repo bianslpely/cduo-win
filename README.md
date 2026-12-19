@@ -13,10 +13,79 @@ Cduo 是一个菜单栏小工具，适合有两个或更多 Claude 账号、主�
 
 ## 适合谁
 
-- 用 Mac（macOS 13 或更新），主要在 **Claude 桌面版**里聊天、写代码；
+- 用 Mac（macOS 13 或更新）或 **Windows 10/11**（命令行版，支持一键切号、会话列表同步、额度查询与定时后台调度），主要在 **Claude 桌面版**里聊天、写代码；
 - 有**两个或更多 Claude 账号**，额度主要卡在「5 小时」限额上。
 
-## 安装
+## Windows 桌面 App（`v0.7.1-win` 精简纯桌面切号 + 加密导出/导入版）
+
+### 安装与启动（图形化安装向导，推荐）
+
+`0.7.1-win` 专注于稳定可靠的 **Claude 桌面版账号切换**与**跨机加密账号导出/导入**：不包含用量统计、5h/7d 进度环、CLI/OAuth 授权、自动切号、预热与会话同步，零联网、零 CLI 凭据耦合、零后台额度监控计划任务。
+
+执行打包命令可生成独立程序 `dist\Cduo.exe` 以及图形化安装向导 `dist\Cduo-Setup-0.7.1.exe`：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_win.ps1 -WithSetup
+```
+
+双击 `dist\Cduo-Setup-0.7.1.exe` 按四步向导完成本机安装（无需 Python 环境，默认保留 `~/.cduo` 用户数据，自动清理遗留 `CduoTick` 计划任务）；也支持静默安装：
+
+```powershell
+.\dist\Cduo-Setup-0.7.1.exe --silent --dir "D:\APP\Cduo" --launch
+```
+
+或者在源码目录运行 PowerShell 安装脚本：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install_win.ps1 -InstallDir "D:\APP\Cduo" -Launch
+```
+
+主要特性：
+- **精简稳定界面 + 系统托盘**：暖白/深炭双主题、彩色头像徽章、右上角「重新检测」文字按钮（纯本地只读、不联网、不阻塞切号），区分 `● 使用中` / `当前配置`（未运行）/ `待启动确认`，底部 2×2 清晰布局提供「添加账号」「备份与恢复」「导入账号」「导出账号」；
+- **跨机加密导出与导入桌面账号包（`.json`）**：
+  - 导出仅包含桌面版登录态与 `Cookies`（不含 CLI 凭据与用量数据），**强制设置至少 6 位传输口令**（PBKDF2-HMAC-SHA256 200k + AES-256-GCM 加密，禁止明文导出）；单张卡片 `⋯` 菜单也支持直出「导出此账号 (.json)…」；
+  - 导入时自动识别加密包并校验文件大小上限（16 MB），使用目标电脑 Claude 桌面版的 `Local State` / Windows DPAPI 密钥重新封装；**GUI 与 CLI 统一默认自动重命名（不覆盖现有账号）**，防重复 UUID 并具备暂存交换与失败完整回滚；
+  - CLI 入口仅开放 `export-account` 与 `import-account`（通过 `--password-env <环境变量>` 或交互式隐藏输入读取口令，禁止命令行明文 `--password`）；
+- **严格身份校验与回滚保护**：统一身份判定入口（拒绝重复 UUID 猜测与缺 token 误判 `already_active`），切换/恢复/登录准备均受统一文件互斥锁保护；恢复前校验备份 JSON 可读性并保护源备份不被清理，启动后二次核对实际 UUID 与登录态，中途失败自动对称回滚；
+- **安全安装与卸载**：拒绝盘符根目录、公共父目录（如 `D:\APP`）及非空无关目录；基于 `install_manifest.json` 白名单与 UTF-8 BOM `uninstall.ps1` 卸载，默认保留 `~/.cduo` 用户数据。
+- **卸载**：在 Windows「设置 → 应用 → 已安装的应用」中直接卸载 Cduo，或运行安装目录下的 `uninstall.ps1`（仅删除白名单文件，默认保留 `~/.cduo`）。
+
+### 方式二：命令行与 Claude Skill（可选）
+
+要求：Windows 10/11 + Python 3.9 及以上（仅使用标准库，无需安装第三方依赖）。
+
+**1. 安装命令行与 Skill：** 在仓库目录下打开 PowerShell 运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+脚本会把核心复制到 `%USERPROFILE%\.cduo\app\cduo`，在 `%USERPROFILE%\.local\bin` 生成 `cduo.cmd`（PowerShell/CMD）和 `cduo`（Git Bash / Claude Code），并自动把该目录加入用户 `PATH`、安装 Claude Skill。
+
+**2. 自检与配置账号：** 新开一个终端窗口运行：
+
+```powershell
+cduo doctor            # 检查桌面版数据目录、Cookies 路径、版本与环境
+cduo setup             # 交互式添加账号并保存各账号桌面版登录快照
+```
+
+**3. 切号与会话同步：**
+
+```powershell
+cduo status            # 查看各账号 5 小时额度与切换建议
+cduo switch [名字]     # 切换桌面版账号（自动关闭/重启 Claude 并同步会话）
+cduo sync              # 手动同步各账号/组织目录间的桌面版会话列表（--dry-run 可预览）
+cduo restore           # 查看或恢复切号前的登录备份（cduo restore latest）
+cduo agents install    # 安装 Windows 计划任务（CduoTick，每 5 分钟后台查额度与同步会话）
+```
+
+Windows 适配说明：
+- 自动识别 MSIX 版（`%LOCALAPPDATA%\Claude-Data\claude_*`）、旧版 MSIX 以及传统安装（`%APPDATA%\Claude`）的数据目录，并兼容 `Network\Cookies` 与根目录 `Cookies`；
+- Windows 下 Claude 桌面版运行时会独占锁定 `Network\Cookies`，`cduo` 会在关闭桌面版后自动完成 Cookies 校验、登录备份与组织 Cookie 学习；
+- 仅使用精确 PID 关闭桌面版进程，不会误杀终端里的独立或内置 `claude` CLI；
+- 依赖 macOS 辅助功能模拟按键的「自动续上输入」功能暂仅限 macOS；核心的切号、本地会话同步、图形面板、系统托盘、错峰预热、备份恢复与后台计划任务均已在 Windows 完整支持。
+
+## macOS 安装
 
 **1. 先装苹果的命令行工具**（装过可跳过，用于编译菜单栏小程序）。打开「终端」App，运行：
 

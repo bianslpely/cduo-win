@@ -43,12 +43,25 @@ def creds(name, left_sec, token):
         "scopes": ["user:inference"]}}))
 creds("A", 3600, "tokA"); creds("B", 3600, "tokB")
 
-def cookies_db(path, cols=("host_key", "name", "value", "encrypted_value", "path"), marker="x"):
+def cookies_db(path, cols=("host_key", "name", "value", "encrypted_value", "path", "expires_utc"), marker="x"):
     with contextlib.suppress(FileNotFoundError): path.unlink()
     con = sqlite3.connect(str(path))
-    con.execute(f"create table cookies ({', '.join(c + ' TEXT' for c in cols)})")
+    col_defs = ", ".join(f"{c} INTEGER" if c == "expires_utc" else f"{c} TEXT" for c in cols)
+    con.execute(f"create table cookies ({col_defs})")
     con.execute("create table meta (k TEXT)")
     con.execute("insert into meta values (?)", (marker,))
+    if {"host_key", "name", "encrypted_value"} <= set(cols):
+        future_utc = int((time.time() + 86400 * 30 + 11644473600) * 1e6)
+        if "expires_utc" in cols:
+            con.execute(
+                "insert into cookies (host_key, name, value, encrypted_value, path, expires_utc) values (?, ?, '', ?, '/', ?)",
+                (".claude.ai", "sessionKey", "v10validfakesession", future_utc),
+            )
+        else:
+            con.execute(
+                "insert into cookies (host_key, name, value, encrypted_value, path) values (?, ?, '', ?, '/')",
+                (".claude.ai", "sessionKey", "v10validfakesession"),
+            )
     con.commit(); con.close()
 
 def cookie_marker(path):
@@ -135,7 +148,10 @@ u = m.fetch_account_usage(cfg, ACC_A)
 ok(u["ok"] and u["util"] == 42.0, "usage fetched with the new token")
 
 # ───── 3. 请求头里的版本号跟着本机 claude 走 ─────
-fake = T/"bin"/"claude"; fake.parent.mkdir(); fake.write_text("#!/bin/sh\necho '2.3.4 (Claude Code)'\n"); fake.chmod(0o755)
+if sys.platform == "win32":
+    fake = T/"bin"/"claude.cmd"; fake.parent.mkdir(); fake.write_text("@echo off\r\necho 2.3.4 (Claude Code)\r\n", encoding="utf-8")
+else:
+    fake = T/"bin"/"claude"; fake.parent.mkdir(); fake.write_text("#!/bin/sh\necho '2.3.4 (Claude Code)'\n", encoding="utf-8"); fake.chmod(0o755)
 cache = m.CDUO/".claude-version"
 with contextlib.suppress(FileNotFoundError): cache.unlink()
 ok(m.claude_version(dict(cfg, claude_bin=str(fake))) == "2.3.4", "version read from local claude")
@@ -144,9 +160,12 @@ cache.unlink()
 ok(m.claude_version(dict(cfg, claude_bin=None)) == m.UA_FALLBACK_VERSION and not cache.exists(),
    "claude missing → fallback version, and nothing cached")
 ok(m.claude_version(dict(cfg, claude_bin=str(fake))) == "2.3.4", "claude installed later → real version picked up right away")
-bad = T/"bin"/"claude-broken"; bad.write_text("#!/bin/sh\necho oops\n"); bad.chmod(0o755)
+if sys.platform == "win32":
+    bad = T/"bin"/"claude-broken.cmd"; bad.write_text("@echo off\r\necho oops\r\n", encoding="utf-8")
+else:
+    bad = T/"bin"/"claude-broken"; bad.write_text("#!/bin/sh\necho oops\n", encoding="utf-8"); bad.chmod(0o755)
 cache.unlink()
-ok(m.claude_version(dict(cfg, claude_bin=str(bad))) == m.UA_FALLBACK_VERSION and cache.read_text() == "",
+ok(m.claude_version(dict(cfg, claude_bin=str(bad))) == m.UA_FALLBACK_VERSION and cache.read_text(encoding="utf-8") == "",
    "claude gives no version → fallback, retry after an hour instead of every request")
 
 # ───── 4. 通知队列：一条一个文件，并发写不丢 ─────
@@ -182,27 +201,30 @@ m.fetch_account_usage = real_fetch
 desktop(UA, "encA", "dA")
 before_conf = (AS/"config.json").read_text()
 real_restore = m.restore_profile
-def broken_restore(name):
-    real_restore(name)              # config.json、Cookies 已经换成 B 的了……
+def broken_restore(name, *args, **kwargs):
+    real_restore(name, *args, **kwargs)              # config.json、Cookies 已经换成 B 的了……
     raise OSError("磁盘满了")         # ……然后出错
 m.restore_profile = broken_restore
 exited, out, err = capture(m.do_switch, cfg, "B")
 m.restore_profile = real_restore
-ok(exited and "已恢复到切换前的登录" in err, f"half-done switch → error mentions the rollback: {err.strip()[-50:]}")
+ok(exited and "已自动恢复到切换前的登录状态" in err, f"half-done switch → error mentions the rollback: {err.strip()[-60:]}")
 ok((AS/"config.json").read_text() == before_conf and cookie_marker(AS/"Cookies") == "dA",
    "half-done switch rolled back to A's login")
 st = m.load_state()
 ok(st.get("desktop_current") != "B" and not st.get("switching"), "state is not marked as switched")
 
-# ───── 7. 会话列表同步失败不影响换号 ─────
+# ───── 7. 纯切号不调用会话同步，切号后状态正确记录 ─────
 real_sync = m.sync_sessions
-def broken_sync(*a, **k): raise RuntimeError("sync boom")
-m.sync_sessions = broken_sync
+sync_called = []
+def spy_sync(*a, **k):
+    sync_called.append(True)
+    raise RuntimeError("sync should not be called")
+m.sync_sessions = spy_sync
 exited, out, err = capture(m.do_switch, cfg, "B")
 m.sync_sessions = real_sync
 conf = json.loads((AS/"config.json").read_text())
-ok(not exited and conf["lastKnownAccountUuid"] == UB and conf.get("keep") == 1 and cookie_marker(AS/"Cookies") == "pB",
-   "session-list sync failure doesn't cancel a completed switch")
+ok(not exited and not sync_called and conf["lastKnownAccountUuid"] == UB and conf.get("keep") == 1 and cookie_marker(AS/"Cookies") == "pB",
+   "pure desktop switch completes without calling sync_sessions")
 st = m.load_state()
 ok(st.get("desktop_current") == "B" and (st.get("last_switch") or {}).get("to") == "B", "state records the switch")
 
@@ -233,7 +255,7 @@ ok(m.desktop_compat_problems() == [], "normal desktop files pass the check")
 (H/"desktop"/"B"/"oauth.json").write_text(json.dumps({"lastKnownAccountUuid": UB}))
 exited, out, err = capture(m.do_switch, cfg, "B")
 ok(exited and json.loads((AS/"config.json").read_text())["lastKnownAccountUuid"] == UA,
-   "snapshot without login info → refused and rolled back")
+   "snapshot without login info → refused before touching live desktop")
 profile("B", UB, "encB", "pB")
 
 # ───── 10. 快照整份替换，被打断也能恢复 ─────

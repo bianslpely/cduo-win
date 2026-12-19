@@ -1,3 +1,13 @@
 build/
+dist/
+dist_staging/
+__pycache__/
+*.pyc
+*.spec
+version.txt
+.agy-cc/
+memory/
+.env
+.env.*
 .DS_Store
 *.swp

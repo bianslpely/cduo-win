@@ -103,14 +103,24 @@ st = m.tick(ci, allow_ping=False)
 ok(not switched and "3 个号都用完了" in notes, f"all three used up → wait, notification says 3 个号: {notes[-1:]}")
 ok(abs((st.get("resume_wait") or {}).get("until", 0) - (time.time() + 60 * MIN)) < 5, "waits for C, which resets first")
 
-# ───── 5. 不带名字的 cduo switch 按同一个规则挑 ─────
+# ───── 5. 不带名字的 cduo switch 仅按本地有效快照选号，不再调用 tick() ─────
 picked = []
+tick_called = []
 m.do_switch = lambda c, target, **kw: picked.append(target)
 real_tick = m.tick
-m.tick = lambda c, **kw: {"accounts": {"A": U(50, 200 * MIN), "B": U(20, 240 * MIN), "C": U(30, 40 * MIN)},
-                          "recommend": {"action": "stay", "target": "A"}, "desktop_current": "A"}
+m.tick = lambda c, **kw: tick_called.append(True)
+real_ds = m.detect_desktop_status
+m.detect_desktop_status = lambda c: {
+    "live_account": "A",
+    "accounts": [
+        {"name": "A", "snapshot_status": "valid"},
+        {"name": "B", "snapshot_status": "missing"},
+        {"name": "C", "snapshot_status": "valid"},
+    ],
+}
 capture(m.cmd_switch, NS(name=None, after_turn=False, no_relaunch=True, force=False, detached=False), cfg)
-ok(picked == ["C"], f"`cduo switch` with no name → C (resets soonest), not just the first other one: {picked}")
+ok(picked == ["C"] and not tick_called, f"`cduo switch` with no name → picks ready snapshot C without tick(): {picked}, tick={tick_called}")
+m.detect_desktop_status = real_ds
 m.tick = real_tick
 m.do_switch = real_do_switch
 
@@ -140,7 +150,7 @@ ok("同一个账号、同一个组织" in out, "adding the same login twice is f
 ok(logins == ["D"] and not installed and "后台调度已经在跑" in out, "only the new account logs in to the desktop; agents left alone")
 
 # ───── 7. cduo remove ─────
-m.current_desktop_profile = lambda c, s: "A"
+(AS/"config.json").write_text(json.dumps({"lastKnownAccountUuid": UUID["A"], "oauth:tokenCacheV2": "tokA"}))
 exited, out, err = capture(m.cmd_remove, NS(name="A", force=False), cfg)
 ok(exited and any(a["name"] == "A" for a in m.load_config()["accounts"]), "can't remove the account the desktop app is using")
 (H/"desktop"/"D").mkdir(parents=True, exist_ok=True); (H/"desktop"/"D"/"oauth.json").write_text("{}")
@@ -149,8 +159,8 @@ cfg = m.load_config()
 exited, out, err = capture(m.cmd_remove, NS(name="D", force=False), cfg)
 names = [a["name"] for a in m.load_config()["accounts"]]
 ok(not exited and names == ["A", "B", "C"] and "D" not in m.load_state()["accounts"], f"remove D → gone from config and state: {names}")
-ok(not (H/"desktop"/"D").exists() and list(m.BACKUP.glob("*-removed-D")), "D's desktop snapshot moved into the backups")
-ok((H/"cli"/"D").exists(), "D's CLI login is kept for re-adding later")
+ok(not (H/"desktop"/"D").exists() and list(m.REMOVED_DIR.glob("*-D")), "D's desktop snapshot archived into removed/")
+ok(not (H/"cli"/"D").exists(), "pure desktop account add does not create unused CLI dir")
 
 # ───── 8. 文字 ─────
 ok(m.accounts_text(2) == "两个号" and m.accounts_text(5) == "5 个号", "wording: 两个号 / 5 个号")

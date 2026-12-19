@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import datetime as dt
-import fcntl
+import getpass
 import hashlib
 import json
 import os
@@ -28,8 +29,25 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
-VERSION = "0.4.2"
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+
+if IS_WIN:
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    import winreg
+    for _stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            if hasattr(_stream, "reconfigure"):
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+else:
+    import fcntl
+
+VERSION = "0.7.1-win"
+SWITCH_COOLDOWN_SEC = float(os.environ.get("CDUO_SWITCH_COOLDOWN", "10"))
 HOME = pathlib.Path.home()
 CDUO = pathlib.Path(os.environ.get("CDUO_HOME", str(HOME / ".cduo")))
 CONFIG = CDUO / "config.json"
@@ -42,17 +60,73 @@ BACKUP = CDUO / "backup"
 BACKUP_KEEP = 15                      # 登录备份、会话列表备份各保留最近 15 份
 PROFILES = CDUO / "desktop"
 CLIROOT = CDUO / "cli"
-APP_SUPPORT = pathlib.Path(os.environ.get(
-    "CDUO_APP_SUPPORT", str(HOME / "Library/Application Support/Claude")))
+
+
+def _default_app_support() -> pathlib.Path:
+    """自动定位 Claude 桌面版数据目录（macOS 与 Windows 多安装形态兼容）。"""
+    if not IS_WIN:
+        return HOME / "Library/Application Support/Claude"
+    local = pathlib.Path(os.environ.get("LOCALAPPDATA", str(HOME / "AppData/Local")))
+    roaming = pathlib.Path(os.environ.get("APPDATA", str(HOME / "AppData/Roaming")))
+    cands: list[pathlib.Path] = []
+    # 1. 新版 MSIX Claude 桌面版（已迁移到 LocalAppData\Claude-Data\claude_*）
+    claude_data = local / "Claude-Data"
+    if claude_data.is_dir():
+        for sub in sorted(claude_data.iterdir()):
+            if sub.is_dir() and (sub / "config.json").exists():
+                cands.append(sub)
+    # 2. 传统 Electron / Squirrel 安装（AppData\Roaming\Claude）
+    if (roaming / "Claude" / "config.json").exists():
+        cands.append(roaming / "Claude")
+    # 3. 旧版 MSIX（未迁移前在 Packages\Claude_*\LocalCache\Roaming\Claude）
+    pkgs = local / "Packages"
+    if pkgs.is_dir():
+        for pkg in sorted(pkgs.glob("Claude_*")):
+            d = pkg / "LocalCache" / "Roaming" / "Claude"
+            if (d / "config.json").exists():
+                cands.append(d)
+    if cands:
+        # 若存在多个候选，优先取 config.json 最近修改的那个
+        return max(cands, key=lambda p: (p / "config.json").stat().st_mtime)
+    if claude_data.is_dir():
+        subs = [p for p in sorted(claude_data.iterdir()) if p.is_dir() and p.name.lower().startswith("claude")]
+        if subs:
+            return subs[0]
+    return roaming / "Claude"
+
+
+APP_SUPPORT = pathlib.Path(os.environ.get("CDUO_APP_SUPPORT") or str(_default_app_support()))
 SESSIONS_ROOT = APP_SUPPORT / "claude-code-sessions"
 BUNDLE_ID = "com.anthropic.claudefordesktop"
 TOKEN_KEYS = ("oauth:tokenCacheV2", "oauth:tokenCache")
 DESKTOP_KEYS = TOKEN_KEYS + ("lastKnownAccountUuid",)
 COOKIE_FILES = ("Cookies", "Cookies-journal")
+COOKIE_EXTRA_CLEAN = ("Cookies-wal", "Cookies-shm")
+WEB_STORAGE_DIRS = ("Local Storage", "Session Storage")
+CLEAR_CACHE_CONFIG_KEYS = ("bootSideSessions", "bootSidebarPlaceholder")
 PRESERVE_POINTER_KEYS = ("remoteMcpServersConfig",)
+
+
+def cookie_dir() -> pathlib.Path:
+    """返回 Cookies 实际所在目录：Windows 新版 Electron 在 Network/ 下，macOS/旧版在根目录。"""
+    net = APP_SUPPORT / "Network"
+    if (net / "Cookies").exists() or (net.is_dir() and not (APP_SUPPORT / "Cookies").exists()):
+        return net
+    return APP_SUPPORT
+
+
+def cookie_db_path() -> pathlib.Path:
+    return cookie_dir() / "Cookies"
+
+
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+AUTH_URL = "https://claude.ai/oauth/authorize"
+REDIRECT_URI = "https://console.anthropic.com/oauth/code/callback"
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+TOKEN_FALLBACK_URL = "https://console.anthropic.com/v1/oauth/token"
+PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+OAUTH_SCOPES = "org:create_api_key user:profile user:inference"
 UA_FALLBACK_VERSION = "2.1.316"       # 读不到本机 claude 版本时，请求头里用这个
 WINDOW = 5 * 3600
 RESUME_CHECK_WAIT = float(os.environ.get("CDUO_RESUME_CHECK_WAIT", "10"))  # 发出续上的话后，最多再等几秒核对
@@ -62,21 +136,22 @@ DRY_PING = os.environ.get("CDUO_DRY_PING") == "1"           # 测试用：不真
 DEFAULT_CONFIG = {
     "claude_bin": None,
     "proxy": "auto",                 # auto=跟随系统代理；""=不用；或 http://127.0.0.1:端口
-    "active_hours": {"start": "06:00", "end": "02:00"},  # 只在这段时间内自动预热
-    "switch_threshold": 95,          # 当前号用到这个百分比就建议/自动切换
-    "auto_switch": "notify",         # off=手动 | notify=提醒我 | idle=用满且空闲时自动切
-    "prewarm_enabled": True,         # 是否自动"提前开始计时"
-    "confirm_switch": True,          # 菜单栏切换前是否弹确认
-    "work_hours": None,              # {"start":"10:00","end":"01:00"}，只用于显示；active_hours 由它推出
-    "pin_org": True,                 # 换号时强制进入该账号的主组织（如 Premium Seat）
-    "auto_resume": True,             # 任务被额度打断后，换号（或额度刷新）时自动发一句"继续"
+    "active_hours": {"start": "06:00", "end": "02:00"},  # 遗留字段（精简版不再自动预热）
+    "switch_threshold": 95,          # 遗留字段
+    "auto_switch": "off",            # 精简版固定为手动切换
+    "prewarm_enabled": False,        # 精简版停用自动预热
+    "confirm_switch": True,          # 界面切换前是否弹确认
+    "work_hours": None,              # 遗留字段
+    "pin_org": False,                # 精简版默认关闭组织固定（避免同组织多账号干预）
+    "sync_cli_active": False,        # 精简版停用 CLI 凭据同步
+    "auto_resume": False,            # 精简版停用自动续上
     "projects_dirs": [str(HOME / ".claude/projects")],
     "accounts": [],
 }
 
 MODE_TEXT = {"off": "手动", "notify": "提醒我", "idle": "全自动（用完自动换号，被打断的任务自动续上）"}
 
-TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+TTY = bool(sys.stdout and hasattr(sys.stdout, "isatty") and sys.stdout.isatty()) and not os.environ.get("NO_COLOR")
 C = {k: (v if TTY else "") for k, v in {
     "r": "\033[0m", "b": "\033[1m", "d": "\033[2m", "g": "\033[32m",
     "y": "\033[33m", "red": "\033[31m", "c": "\033[36m"}.items()}
@@ -128,29 +203,86 @@ def read_json(p: pathlib.Path, default=None):
         raise RuntimeError(f"读取 {p} 失败: {e}")
 
 
+def _atomic_replace(src: pathlib.Path, dst: pathlib.Path, retries: int = 8) -> None:
+    """Windows 下杀软或并发读取可能短暂占用目标文件，失败时短暂重试。"""
+    for i in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if not IS_WIN or i == retries - 1:
+                raise
+            time.sleep(0.05 * (i + 1))
+
+
 def write_json(p: pathlib.Path, data, mode: int = 0o600, indent=1) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{time.time_ns()}")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=indent), encoding="utf-8")
-    os.chmod(tmp, mode)
-    os.replace(tmp, p)
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, mode)
+    _atomic_replace(tmp, p)
+
+
+if IS_WIN:
+    import threading
+    _WIN_THREAD_LOCKS: dict[str, threading.Lock] = {}
+    _WIN_LOCKS_GUARD = threading.Lock()
 
 
 @contextlib.contextmanager
 def file_lock(name: str, blocking: bool = True):
     CDUO.mkdir(parents=True, exist_ok=True)
-    fh = open(CDUO / f".{name}.lock", "w")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-    except BlockingIOError:
-        fh.close()
+    lock_path = CDUO / f".{name}.lock"
+    if not IS_WIN:
+        fh = open(lock_path, "w", encoding="utf-8")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            fh.close()
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            fh.close()
+        return
+
+    with _WIN_LOCKS_GUARD:
+        tlock = _WIN_THREAD_LOCKS.setdefault(name, threading.Lock())
+    if not tlock.acquire(blocking=blocking):
         yield False
         return
+    fh = None
+    locked = False
     try:
+        fh = open(lock_path, "a+b")
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        while True:
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                locked = True
+                break
+            except OSError:
+                if not blocking:
+                    yield False
+                    return
+                time.sleep(0.02)
         yield True
     finally:
-        fcntl.flock(fh, fcntl.LOCK_UN)
-        fh.close()
+        if locked and fh is not None:
+            with contextlib.suppress(OSError):
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.close()
+        tlock.release()
 
 
 def parse_iso(s):
@@ -189,6 +321,29 @@ def menubar_alive() -> bool:
         return False
 
 
+def _win_notify(msg: str, title: str = "Cduo") -> None:
+    """Windows 系统通知兜底（非阻塞 PowerShell Toast，失败静默忽略）。"""
+    ps_esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
+    xml = (f"<toast><visual><binding template='ToastGeneric'>"
+           f"<text>{ps_esc(title)}</text><text>{ps_esc(msg)}</text>"
+           f"</binding></visual></toast>")
+    script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;"
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;"
+        f"$x = New-Object Windows.Data.Xml.Dom.XmlDocument; $x.LoadXml('{xml}');"
+        "$t = New-Object Windows.UI.Notifications.ToastNotification $x;"
+        "$n = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe');"
+        "$n.Show($t)"
+    )
+    with contextlib.suppress(Exception):
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", script],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+
 def notify(msg: str, title: str = "Cduo", kind: str = "info", target: str | None = None) -> None:
     """菜单栏 App 在跑时交给它发（带按钮、图标统一）；否则用系统通知兜底。
 
@@ -203,7 +358,10 @@ def notify(msg: str, title: str = "Cduo", kind: str = "info", target: str | None
         tmp = NOTIFY_DIR / f".{name}.tmp"
         tmp.write_text(json.dumps({"t": now(), "title": title, "msg": msg, "kind": kind, "target": target},
                                   ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, NOTIFY_DIR / name)
+        _atomic_replace(tmp, NOTIFY_DIR / name)
+        return
+    if IS_WIN:
+        _win_notify(msg, title)
         return
     esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
     subprocess.run(["osascript", "-e",
@@ -217,12 +375,98 @@ def in_desktop_app() -> bool:
             or os.environ.get("__CFBundleIdentifier") == BUNDLE_ID)
 
 
+if IS_WIN:
+    _TH32CS_SNAPPROCESS = 0x00000002
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def _win_proc_path(pid: int) -> str:
+    """通过 Win32 QueryFullProcessImageNameW 读取进程完整路径（无需管理员权限）。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    h = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        sz = wintypes.DWORD(1024)
+        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+            return buf.value
+        return ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def _win_process_table() -> dict:
+    """返回 {pid: (ppid, exe_name)}，毫秒级枚举所有进程。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    snap = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return {}
+    procs = {}
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                procs[int(pe.th32ProcessID)] = (int(pe.th32ParentProcessID), pe.szExeFile)
+                if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+    return procs
+
+
+def _is_win_desktop_exe(path: str) -> bool:
+    """判断可执行文件路径是否是 Windows Claude 桌面版（排除内置或独立 Claude Code CLI）。"""
+    if not path:
+        return False
+    norm = path.replace("/", "\\").lower()
+    if not norm.endswith("\\claude.exe"):
+        return False
+    if any(x in norm for x in ("\\claude-code\\", "\\node_modules\\", "\\npm\\", "\\.local\\bin\\", "\\.claude\\")):
+        return False
+    return ("\\windowsapps\\claude_" in norm
+            or "\\anthropicclaude\\" in norm
+            or "\\programs\\claude\\" in norm
+            or "\\claude\\app\\claude.exe" in norm)
+
+
 def under_claude_process() -> bool:
     """当前进程是不是 Claude 桌面版的子进程。是的话，Claude 一退出这里也会被杀掉。
 
-    只看环境变量会误判（变量可能被别的终端继承），所以沿父进程链往上找 Claude.app。
+    只看环境变量会误判（变量可能被别的终端继承），所以沿父进程链往上找 Claude 桌面版进程。
     """
     if FAKE_DESKTOP:
+        return False
+    if IS_WIN:
+        try:
+            procs = _win_process_table()
+        except Exception:
+            return in_desktop_app()
+        pid, seen = os.getpid(), set()
+        while pid in procs and pid > 0 and pid not in seen:
+            seen.add(pid)
+            ppid, exe = procs[pid]
+            if exe.lower() == "claude.exe" and _is_win_desktop_exe(_win_proc_path(pid)):
+                return True
+            pid = ppid
         return False
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=5).stdout
@@ -244,7 +488,22 @@ def under_claude_process() -> bool:
 
 
 def open_in_terminal(argv: list) -> bool:
-    """在 macOS 自带的「终端」App 里新开一个窗口运行 cduo 命令。"""
+    """在系统独立终端窗口里运行 cduo 命令。"""
+    if IS_WIN:
+        CDUO.mkdir(parents=True, exist_ok=True)
+        if getattr(sys, "frozen", False):
+            cmd_list = [sys.executable, "--cli"] + argv
+        else:
+            cmd_list = [sys.executable, os.path.abspath(__file__)] + argv
+        try:
+            subprocess.Popen(
+                ["cmd.exe", "/k", subprocess.list2cmdline(cmd_list)],
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+                cwd=str(HOME),
+            )
+            return True
+        except Exception:
+            return False
     import shlex
     script = CDUO / "run.command"
     CDUO.mkdir(parents=True, exist_ok=True)
@@ -255,14 +514,16 @@ def open_in_terminal(argv: list) -> bool:
 
 
 def need_real_terminal(argv: list, what: str) -> None:
-    """这个命令会关掉 Claude；如果正跑在 Claude 里，就换到「终端」App 里去跑。"""
+    """这个命令会关掉 Claude；如果正跑在 Claude 里，就换到外部终端窗口里去跑。"""
     if not under_claude_process():
         return
     if open_in_terminal(argv):
+        where = "Windows 终端窗口" if IS_WIN else "macOS 的「终端」App"
         print(f"{what}过程中要重启 Claude，不能在 Claude 里面运行。\n"
-              f"已经在 macOS 的「终端」App 里打开了 cduo {' '.join(argv)}，请切到那个窗口继续。")
+              f"已经在{where}里打开了 cduo {' '.join(argv)}，请切到那个窗口继续。")
         sys.exit(0)
-    die(f"{what}过程中要重启 Claude，请打开 macOS 自带的「终端」App（启动台 → 其他 → 终端）运行：cduo {' '.join(argv)}")
+    hint = "Windows 终端 / PowerShell" if IS_WIN else "macOS 自带的「终端」App（启动台 → 其他 → 终端）"
+    die(f"{what}过程中要重启 Claude，请打开{hint}运行：cduo {' '.join(argv)}")
 
 
 # ───────────────────────── 配置 / 状态 ─────────────────────────
@@ -333,9 +594,20 @@ def find_claude_bin() -> str | None:
     w = shutil.which("claude")
     if w:
         cands.append(w)
-    cands += sorted(glob_paths(str(HOME / ".nvm/versions/node/*/bin/claude")), reverse=True)
-    cands += [str(HOME / ".local/bin/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
-              str(HOME / ".claude/local/claude")]
+    if IS_WIN:
+        appdata = pathlib.Path(os.environ.get("APPDATA", str(HOME / "AppData/Roaming")))
+        local = pathlib.Path(os.environ.get("LOCALAPPDATA", str(HOME / "AppData/Local")))
+        cands += [
+            str(HOME / ".local/bin/claude.exe"),
+            str(HOME / ".claude/local/claude.exe"),
+            str(appdata / "npm/claude.cmd"),
+            str(appdata / "npm/claude.CMD"),
+            str(local / "Programs/claude-code/claude.exe"),
+        ]
+    else:
+        cands += sorted(glob_paths(str(HOME / ".nvm/versions/node/*/bin/claude")), reverse=True)
+        cands += [str(HOME / ".local/bin/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
+                  str(HOME / ".claude/local/claude")]
     for c in cands:
         p = pathlib.Path(c)
         if not p.exists():
@@ -349,6 +621,17 @@ def find_claude_bin() -> str | None:
             pass
         return str(p)
     # 没单独装 Claude Code 的话，用桌面版自带的那份（版本号目录会随更新变化）
+    if IS_WIN:
+        def _ver_win(path):
+            try:
+                return tuple(int(x) for x in pathlib.Path(path).parts[-3].split("."))
+            except Exception:
+                return ()
+        bundled = glob_paths(str(APP_SUPPORT / "claude-code" / "*" / "*" / "claude.exe"))
+        for c in sorted(bundled, key=_ver_win, reverse=True):
+            if os.path.isfile(c):
+                return c
+        return None
     def _ver(path):
         try:
             return tuple(int(x) for x in pathlib.Path(path).parts[-6].split("."))
@@ -366,7 +649,37 @@ def glob_paths(pattern: str):
     return glob.glob(pattern)
 
 
+def _parse_win_proxy_server(srv: str) -> str | None:
+    srv = (srv or "").strip()
+    if not srv:
+        return None
+    if "=" in srv:
+        parts = {}
+        for item in srv.split(";"):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                parts[k.strip().lower()] = v.strip()
+        chosen = parts.get("https") or parts.get("http")
+        if not chosen:
+            return None
+        srv = chosen
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", srv):
+        srv = "http://" + srv
+    return srv
+
+
 def system_proxy() -> str | None:
+    if IS_WIN:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as k:
+                en, _ = winreg.QueryValueEx(k, "ProxyEnable")
+                if int(en) != 1:
+                    return None
+                srv, _ = winreg.QueryValueEx(k, "ProxyServer")
+                return _parse_win_proxy_server(str(srv))
+        except Exception:
+            return None
     try:
         out = subprocess.run(["scutil", "--proxy"], capture_output=True, text=True, timeout=5).stdout
     except Exception:
@@ -390,22 +703,29 @@ def clean_env(cfg: dict, cli_dir: str | None = None) -> dict:
     """给 claude 子进程一个干净环境：去掉桌面版/中转注入的变量，只保留正常代理。"""
     env = {}
     for k, v in os.environ.items():
-        if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_")) or k in ("CLAUDECODE", "CLAUDE_CONFIG_DIR", "__CFBundleIdentifier"):
+        ku = k.upper() if IS_WIN else k
+        if ku.startswith(("ANTHROPIC_", "CLAUDE_CODE_")) or ku in ("CLAUDECODE", "CLAUDE_CONFIG_DIR", "__CFBUNDLEIDENTIFIER"):
             continue
         if k.lower() in ("http_proxy", "https_proxy", "all_proxy") and (":64421" in v or ":64422" in v):
             continue  # ReClaude 的拦截代理
-        if k in ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR") and "/.reclaude/" in v:
+        if ku in ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR") and ("/.reclaude/" in v.replace("\\", "/")):
             continue
         env[k] = v
     px = proxy_url(cfg)
     if px and not any(k.lower() == "https_proxy" for k in env):
         env["HTTPS_PROXY"] = env["HTTP_PROXY"] = px
-        env.setdefault("NO_PROXY", "localhost,127.0.0.1,::1,.local")
-    path = env.get("PATH", "")
-    extra = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        if not any(k.lower() == "no_proxy" for k in env):
+            env["NO_PROXY"] = "localhost,127.0.0.1,::1,.local"
+    path_key = next((k for k in env if k.lower() == "path"), "PATH") if IS_WIN else "PATH"
+    path = env.get(path_key, "")
+    sep = os.pathsep
+    extra = [] if IS_WIN else ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     if cfg.get("claude_bin"):
         extra.insert(0, str(pathlib.Path(cfg["claude_bin"]).parent))
-    env["PATH"] = ":".join([p for p in extra if p not in path.split(":")] + ([path] if path else []))
+    existing = path.split(sep) if path else []
+    existing_norm = {p.lower() for p in existing} if IS_WIN else set(existing)
+    add = [p for p in extra if (p.lower() if IS_WIN else p) not in existing_norm]
+    env[path_key] = sep.join(add + existing)
     if cli_dir:
         env["CLAUDE_CONFIG_DIR"] = cli_dir
     return env
@@ -418,7 +738,7 @@ def claude_version(cfg: dict) -> str:
     have = bool(claude and os.path.exists(claude))
     try:
         age = now() - cache.stat().st_mtime
-        v = cache.read_text().strip()
+        v = cache.read_text(encoding="utf-8").strip()
         if re.fullmatch(r"\d+\.\d+\.\d+", v) and age < 86400:
             return v
         if not v and have and age < 3600:   # 上次跑了 claude 却没拿到版本号：一小时内别反复跑
@@ -429,15 +749,16 @@ def claude_version(cfg: dict) -> str:
         return UA_FALLBACK_VERSION
     v = ""
     try:
-        out = subprocess.run([claude, "--version"], capture_output=True, text=True, timeout=20,
-                             env=clean_env(cfg)).stdout
+        kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WIN else {}
+        out = subprocess.run([claude, "--version"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=20, env=clean_env(cfg), **kw).stdout
         m = re.search(r"\b(\d+\.\d+\.\d+)\b", out)
         v = m.group(1) if m else ""
     except Exception:
         pass
     with contextlib.suppress(OSError):
         CDUO.mkdir(parents=True, exist_ok=True)
-        cache.write_text(v)
+        cache.write_text(v, encoding="utf-8")
     return v or UA_FALLBACK_VERSION
 
 
@@ -455,10 +776,10 @@ def http_json(cfg: dict, url: str, data: dict | None = None, headers: dict | Non
         return json.loads(r.read())
 
 
-# ───────────────────────── CLI 凭据（钥匙串） ─────────────────────────
+# ───────────────────────── CLI 凭据（文件 / 钥匙串） ─────────────────────────
 
 def kc_service(cli_dir: str) -> str:
-    if os.path.normpath(cli_dir) == os.path.normpath(str(HOME / ".claude")):
+    if os.path.normcase(os.path.normpath(cli_dir)) == os.path.normcase(os.path.normpath(str(HOME / ".claude"))):
         return "Claude Code-credentials"
     return "Claude Code-credentials-" + hashlib.sha256(cli_dir.encode("utf-8")).hexdigest()[:8]
 
@@ -467,9 +788,11 @@ def read_creds(cli_dir: str):
     f = pathlib.Path(cli_dir) / ".credentials.json"
     if f.exists():
         try:
-            return json.loads(f.read_text()), "file"
+            return json.loads(f.read_text(encoding="utf-8")), "file"
         except Exception:
             pass
+    if not IS_MAC:
+        return None, None
     out = subprocess.run(["security", "find-generic-password", "-a", os.environ.get("USER", ""),
                           "-w", "-s", kc_service(cli_dir)], capture_output=True, text=True, timeout=10)
     if out.returncode != 0 or not out.stdout.strip():
@@ -482,10 +805,14 @@ def read_creds(cli_dir: str):
 
 def write_creds(cli_dir: str, full: dict, where: str) -> None:
     raw = json.dumps(full, separators=(",", ":"))
-    if where == "file":
+    if where == "file" or not IS_MAC:
         f = pathlib.Path(cli_dir) / ".credentials.json"
-        f.write_text(raw)
-        os.chmod(f, 0o600)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f".{f.name}.tmp.{os.getpid()}.{time.time_ns()}")
+        tmp.write_text(raw, encoding="utf-8")
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o600)
+        _atomic_replace(tmp, f)
         return
     user = os.environ.get("USER", "")
     cmd = f'add-generic-password -U -a "{user}" -s "{kc_service(cli_dir)}" -X {raw.encode().hex()}\n'
@@ -496,10 +823,238 @@ def write_creds(cli_dir: str, full: dict, where: str) -> None:
 
 def cli_identity(cli_dir: str) -> dict:
     p = pathlib.Path(cli_dir)
-    f = (HOME / ".claude.json") if os.path.normpath(cli_dir) == os.path.normpath(str(HOME / ".claude")) else p / ".claude.json"
+    is_default = os.path.normcase(os.path.normpath(cli_dir)) == os.path.normcase(os.path.normpath(str(HOME / ".claude")))
+    f = (HOME / ".claude.json") if is_default else p / ".claude.json"
     a = (read_json(f, {}) or {}).get("oauthAccount") or {}
     return {"account_uuid": a.get("accountUuid"), "org_uuid": a.get("organizationUuid"),
             "email": a.get("emailAddress"), "org_name": a.get("organizationName")}
+
+
+def oauth_pkce_start() -> dict:
+    """生成标准 OAuth 2.0 PKCE (S256) 浏览器授权链接，不依赖外部 claude CLI。"""
+    import base64
+    import secrets
+    import urllib.parse
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    params = {
+        "code": "true",
+        "client_id": CLIENT_ID,
+        "response_type": "code",
+        "redirect_uri": REDIRECT_URI,
+        "scope": OAUTH_SCOPES,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": verifier,
+    }
+    return {
+        "auth_url": f"{AUTH_URL}?{urllib.parse.urlencode(params)}",
+        "code_verifier": verifier,
+        "state": verifier,
+    }
+
+
+def _fetch_oauth_profile(cfg: dict, access_token: str) -> dict:
+    """拉取 OAuth 账号身份与组织信息（兼容多种响应字段层级）。"""
+    try:
+        raw = http_json(
+            cfg, PROFILE_URL,
+            headers={"Authorization": f"Bearer {access_token}", "anthropic-beta": "oauth-2025-04-20"},
+            timeout=20,
+        )
+    except Exception as e:
+        log(f"fetch oauth profile failed: {e}")
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    acc = raw.get("account") if isinstance(raw.get("account"), dict) else raw
+    org = raw.get("organization") if isinstance(raw.get("organization"), dict) else {}
+    return {
+        "accountUuid": acc.get("uuid") or acc.get("accountUuid") or acc.get("id") or raw.get("accountUuid"),
+        "emailAddress": acc.get("email") or acc.get("emailAddress") or raw.get("emailAddress"),
+        "organizationUuid": org.get("uuid") or org.get("organizationUuid") or org.get("id") or raw.get("organizationUuid"),
+        "organizationName": org.get("name") or org.get("organizationName") or raw.get("organizationName"),
+        "organizationType": org.get("organization_type") or org.get("organizationType"),
+        "displayName": acc.get("display_name") or acc.get("displayName") or acc.get("full_name"),
+    }
+
+
+def oauth_pkce_finish(cfg: dict, acct_name: str, raw_code: str, pkce: dict) -> dict:
+    """用浏览器返回的授权码（code#state 或 code）换取 token 并写入该账号专属 CLI 目录。"""
+    a = get_account(cfg, acct_name)
+    text = (raw_code or "").strip()
+    if not text:
+        raise RuntimeError("请先粘贴浏览器页面显示的授权码。")
+    if "#" in text:
+        code, state = text.split("#", 1)
+    else:
+        code, state = text, pkce.get("state", "")
+    code, state = code.strip(), state.strip()
+    payload = {
+        "grant_type": "authorization_code",
+        "client_id": CLIENT_ID,
+        "code": code,
+        "state": state,
+        "redirect_uri": REDIRECT_URI,
+        "code_verifier": pkce["code_verifier"],
+    }
+    tok_resp = None
+    last_err = None
+    for url in (TOKEN_URL, TOKEN_FALLBACK_URL):
+        try:
+            tok_resp = http_json(cfg, url, payload, timeout=30)
+            if tok_resp and tok_resp.get("access_token"):
+                break
+        except Exception as e:
+            last_err = e
+    if not tok_resp or not tok_resp.get("access_token"):
+        raise RuntimeError(f"换取授权令牌失败：{last_err or '服务端未返回 access_token'}（请确认授权码完整且未过期，必要时重新打开授权页）")
+
+    t_ms = int(now() * 1000)
+    expires_in = int(tok_resp.get("expires_in") or 28800)
+    scopes = (tok_resp.get("scope") or OAUTH_SCOPES).split()
+    oauth_obj = {
+        "accessToken": tok_resp["access_token"],
+        "refreshToken": tok_resp.get("refresh_token") or "",
+        "expiresAt": t_ms + expires_in * 1000,
+        "scopes": scopes,
+    }
+    if tok_resp.get("refresh_token_expires_in"):
+        oauth_obj["refreshTokenExpiresAt"] = t_ms + int(tok_resp["refresh_token_expires_in"]) * 1000
+
+    # 从 token 响应或 profile 接口提取账号与组织信息
+    prof = _fetch_oauth_profile(cfg, tok_resp["access_token"])
+    if isinstance(tok_resp.get("account"), dict):
+        prof.setdefault("accountUuid", tok_resp["account"].get("uuid"))
+        prof.setdefault("emailAddress", tok_resp["account"].get("email_address") or tok_resp["account"].get("email"))
+    if isinstance(tok_resp.get("organization"), dict):
+        prof.setdefault("organizationUuid", tok_resp["organization"].get("uuid"))
+        prof.setdefault("organizationName", tok_resp["organization"].get("name"))
+    prof = {k: v for k, v in prof.items() if v}
+
+    cli_dir = pathlib.Path(a["cli_dir"])
+    cli_dir.mkdir(parents=True, exist_ok=True)
+    creds_doc = {"claudeAiOauth": oauth_obj}
+    if prof.get("organizationUuid"):
+        creds_doc["organizationUuid"] = prof["organizationUuid"]
+    write_creds(str(cli_dir), creds_doc, "file")
+
+    cj_path = cli_dir / ".claude.json"
+    cj = read_json(cj_path, {}) or {}
+    if prof:
+        cj["oauthAccount"] = dict(cj.get("oauthAccount") or {}, **prof)
+        write_json(cj_path, cj)
+
+    ident = {
+        "account_uuid": prof.get("accountUuid"),
+        "org_uuid": prof.get("organizationUuid"),
+        "email": prof.get("emailAddress"),
+        "org_name": prof.get("organizationName"),
+    }
+    # 若桌面版已绑定 account_uuid 且与 CLI 不同，保留警告信息但仍写入 email/org
+    for k, v in ident.items():
+        if v and (k != "account_uuid" or not a.get("account_uuid")):
+            a[k] = v
+    save_config(cfg)
+    log(f"PKCE OAuth succeeded for {acct_name} ({ident.get('email') or 'unknown'})")
+    return ident
+
+
+def inspect_local_claude_cli() -> dict | None:
+    """检查本机默认 ~/.claude 是否存在可导入的 Claude Code CLI 凭据。"""
+    default_dir = str(HOME / ".claude")
+    full, where = read_creds(default_dir)
+    c = (full or {}).get("claudeAiOauth") or {}
+    if not c or (not c.get("accessToken") and not c.get("refreshToken")):
+        return None
+    ident = cli_identity(default_dir)
+    exp = (c.get("expiresAt") or 0) / 1000
+    return {
+        "account_uuid": ident.get("account_uuid"),
+        "org_uuid": ident.get("org_uuid"),
+        "email": ident.get("email"),
+        "org_name": ident.get("org_name"),
+        "has_refresh": bool(c.get("refreshToken")),
+        "valid": exp > now() + 60,
+        "where": where,
+    }
+
+
+def import_local_cli_creds(cfg: dict, acct_name: str, allow_mismatch: bool = False) -> dict:
+    """将本机 ~/.claude 已登录的 CLI 凭据导入到账号专属目录，并立即尝试刷新 token。"""
+    a = get_account(cfg, acct_name)
+    default_dir = str(HOME / ".claude")
+    full, _where = read_creds(default_dir)
+    c = (full or {}).get("claudeAiOauth") or {}
+    if not c:
+        raise RuntimeError("本机 ~/.claude 中没有找到已登录的 Claude Code 凭据。")
+    ident = cli_identity(default_dir)
+    if (not allow_mismatch) and a.get("account_uuid") and ident.get("account_uuid") \
+            and a["account_uuid"] != ident["account_uuid"]:
+        raise RuntimeError(
+            f"本机 ~/.claude 登录的是 {ident.get('email') or ident['account_uuid'][:8]}，"
+            f"与账号【{acct_name}】的 UUID 不一致，未导入。"
+        )
+    cli_dir = pathlib.Path(a["cli_dir"])
+    cli_dir.mkdir(parents=True, exist_ok=True)
+    write_creds(str(cli_dir), full, "file")
+    src_cj = read_json(HOME / ".claude.json", {}) or {}
+    if isinstance(src_cj.get("oauthAccount"), dict):
+        dst_cj_p = cli_dir / ".claude.json"
+        dst_cj = read_json(dst_cj_p, {}) or {}
+        dst_cj["oauthAccount"] = src_cj["oauthAccount"]
+        write_json(dst_cj_p, dst_cj)
+    for k, v in ident.items():
+        if v and (k != "account_uuid" or not a.get("account_uuid")):
+            a[k] = v
+    save_config(cfg)
+    # 若 accessToken 已过期但有 refreshToken，立即用自有目录刷新一次
+    tok = ensure_fresh_token(cfg, a, force=False)
+    if not tok and c.get("refreshToken"):
+        tok = ensure_fresh_token(cfg, a, force=True)
+    if not tok:
+        raise RuntimeError("已导入本机凭据，但 token 已过期且刷新失败，请改用「浏览器 PKCE 授权」重新登录。")
+    log(f"imported local ~/.claude CLI creds into {acct_name}")
+    return ident
+
+
+def sync_active_cli_account(cfg: dict, acct_name: str, _allow_in_fake: bool = False) -> bool:
+    """参考 claude-swap/ccswitch：切号时同步将目标账号的 CLI 凭据写入本机 ~/.claude，实现桌面版与终端联动。"""
+    if (FAKE_DESKTOP and not _allow_in_fake) or not cfg.get("sync_cli_active", True):
+        return False
+    a = next((x for x in cfg["accounts"] if x["name"] == acct_name), None)
+    if not a or not a.get("cli_dir"):
+        return False
+    src_dir = str(a["cli_dir"])
+    default_dir = str(HOME / ".claude")
+    if os.path.normcase(os.path.normpath(src_dir)) == os.path.normcase(os.path.normpath(default_dir)):
+        return False
+    full, _where = read_creds(src_dir)
+    if not full or "claudeAiOauth" not in full:
+        return False
+    # 确保写过去之前 token 是最新的
+    with contextlib.suppress(Exception):
+        ensure_fresh_token(cfg, a)
+        full2, _ = read_creds(src_dir)
+        if full2 and "claudeAiOauth" in full2:
+            full = full2
+    try:
+        cur_default, _ = read_creds(default_dir)
+        if cur_default:
+            write_json(CLIROOT / ".last-default-credentials.json", cur_default)
+        write_creds(default_dir, full, "file")
+        src_cj = read_json(pathlib.Path(src_dir) / ".claude.json", {}) or {}
+        oa = src_cj.get("oauthAccount")
+        if isinstance(oa, dict) and oa:
+            main_cj_p = HOME / ".claude.json"
+            main_cj = read_json(main_cj_p, {}) or {}
+            main_cj["oauthAccount"] = oa
+            write_json(main_cj_p, main_cj, mode=0o600, indent=2)
+        log(f"synced active ~/.claude CLI credentials to {acct_name}")
+        return True
+    except Exception as e:
+        log(f"sync active ~/.claude CLI failed for {acct_name}: {e}")
+        return False
 
 
 _TOKEN_ERR: dict = {}   # 账号名 -> 最近一次拿不到 token 的原因（显示在额度那一栏）
@@ -531,7 +1086,10 @@ def ensure_fresh_token(cfg: dict, acct: dict, force: bool = False) -> str | None
     剩不到 20 分钟时去刷新。刷新失败、或者别的进程正在刷新时，只要旧 token 还没真正过期就先用着，
     不会因为一次刷新没成功就显示"凭据过期"。
     """
-    name, cli_dir = acct["name"], acct["cli_dir"]
+    name, cli_dir = acct["name"], acct.get("cli_dir")
+    if not cli_dir:
+        _TOKEN_ERR[name] = "未配置 CLI 目录"
+        return None
     full, where = read_creds(cli_dir)
     if not full or "claudeAiOauth" not in full:
         _TOKEN_ERR[name] = "未登录"
@@ -657,8 +1215,10 @@ def do_ping(cfg: dict, acct: dict, reason: str) -> bool:
            "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
            "--output-format", "json"]
     try:
+        kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WIN else {}
         p = subprocess.run(cmd, cwd=pingdir, env=clean_env(cfg, acct["cli_dir"]),
-                           capture_output=True, text=True, timeout=180)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=180, **kw)
         try:
             ok = p.returncode == 0 and json.loads(p.stdout).get("is_error") is False
         except Exception:
@@ -672,9 +1232,107 @@ def do_ping(cfg: dict, acct: dict, reason: str) -> bool:
 
 # ───────────────────────── 桌面版：进程 ─────────────────────────
 
+def _win_find_msix_info() -> dict | None:
+    """从 Windows 注册表读取 MSIX 版 Claude 桌面版的包名、版本、AUMID 和安装目录。"""
+    if not IS_WIN:
+        return None
+    reg_path = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    found = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as k:
+            i = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(k, i)
+                    i += 1
+                except OSError:
+                    break
+                m = re.match(r"^(Claude)_(\d+\.\d+\.\d+\.\d+)_[^_]+_[^_]*_([^_]+)$", name, re.I)
+                if not m:
+                    continue
+                root = ""
+                with contextlib.suppress(OSError):
+                    with winreg.OpenKey(k, name) as sk:
+                        root, _ = winreg.QueryValueEx(sk, "PackageRootFolder")
+                ver = m.group(2)
+                pfn = f"{m.group(1)}_{m.group(3)}"
+                app_id = "Claude"
+                if root:
+                    mf = pathlib.Path(root) / "AppxManifest.xml"
+                    with contextlib.suppress(OSError):
+                        txt = mf.read_text(encoding="utf-8", errors="replace")
+                        am = re.search(r'<Application\s+[^>]*Id="([^"]+)"', txt)
+                        if am:
+                            app_id = am.group(1)
+                found.append((tuple(int(x) for x in ver.split(".")), {
+                    "full_name": name, "version": ver, "pfn": pfn, "aumid": f"{pfn}!{app_id}", "root": root,
+                }))
+    except OSError:
+        return None
+    return max(found, key=lambda x: x[0])[1] if found else None
+
+
+def _win_wait_cookies_unlocked(timeout: float = 8.0) -> None:
+    """Windows 下等操作系统彻底释放对 Cookies 与 WAL/SHM 文件的独占句柄；超时则抛异常中止操作。"""
+    cdir = cookie_dir()
+    targets = [cdir / fn for fn in COOKIE_FILES + COOKIE_EXTRA_CLEAN if (cdir / fn).exists()]
+    if not targets:
+        return
+    t0 = now()
+    while True:
+        locked_name = None
+        for fp in targets:
+            if not fp.exists():
+                continue
+            try:
+                with open(fp, "r+b"):
+                    pass
+            except PermissionError:
+                locked_name = fp.name
+                break
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                if getattr(e, "winerror", None) in (32, 33):
+                    locked_name = fp.name
+                    break
+                raise RuntimeError(f"无法检查桌面版文件占用状态（{fp.name}：{e}）")
+        if not locked_name:
+            return
+        if now() - t0 >= timeout:
+            raise RuntimeError(
+                f"Claude 桌面版文件 {locked_name} 仍被占用（等待 {timeout:.0f}s 超时），已取消操作以防损坏登录态。"
+            )
+        time.sleep(0.2)
+
+
+def _win_wait_desktop_started(timeout: float = 15.0) -> bool:
+    """等待 Windows Claude 桌面版进程实际启动。"""
+    if FAKE_DESKTOP:
+        return True
+    t0 = now()
+    while now() - t0 < timeout:
+        if desktop_pids():
+            return True
+        time.sleep(0.3)
+    return False
+
+
 def desktop_pids() -> list:
     if FAKE_DESKTOP:
         return []
+    if IS_WIN:
+        procs = _win_process_table()
+        pids = []
+        for pid, (_ppid, exe) in procs.items():
+            if exe.lower() == "claude.exe":
+                p_path = _win_proc_path(pid)
+                if not p_path:
+                    log(f"warning: unable to read executable path for claude.exe pid={pid}")
+                    continue
+                if _is_win_desktop_exe(p_path):
+                    pids.append(pid)
+        return pids
     # pgrep 在某些沙箱里看不到 App 进程，用 ps 按可执行路径匹配（区分大小写，避开内置的 claude.app/…/claude）
     out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True).stdout
     pids = []
@@ -686,7 +1344,63 @@ def desktop_pids() -> list:
 
 
 def quit_desktop(timeout: int = 40) -> None:
-    if FAKE_DESKTOP or not desktop_pids():
+    if FAKE_DESKTOP:
+        return
+    if IS_WIN:
+        pids = desktop_pids()
+        if pids:
+            # 1. 先发 WM_CLOSE 尝试优雅退出（只针对桌面版 PID，绝不误伤独立/内置 claude-code CLI）
+            cmd = ["taskkill"]
+            for p in pids:
+                cmd += ["/PID", str(p)]
+            r1 = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+            if r1.returncode != 0 and desktop_pids():
+                log(f"quit_desktop graceful taskkill returned {r1.returncode}: {(r1.stderr or r1.stdout).strip()[:200]}")
+            t0 = now()
+            while desktop_pids() and now() - t0 < min(5, timeout):
+                time.sleep(0.3)
+            rem = desktop_pids()
+            if rem:
+                # 2. 桌面版常驻托盘导致 WM_CLOSE 仅隐藏窗口时：先结束主浏览器根进程，让 NetworkService 有时间落盘 Cookies
+                procs = _win_process_table()
+                rem_set = set(rem)
+                roots = [p for p in rem if (procs.get(p, (0, ""))[0] not in rem_set)]
+                if roots and len(roots) < len(rem):
+                    cmd_r = ["taskkill", "/F"]
+                    for p in roots:
+                        cmd_r += ["/PID", str(p)]
+                    rr = subprocess.run(cmd_r, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                        timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+                    if rr.returncode != 0 and desktop_pids():
+                        log(f"quit_desktop root kill returned {rr.returncode}: {(rr.stderr or rr.stdout).strip()[:200]}")
+                    t_root = now()
+                    while desktop_pids() and now() - t_root < 4.0:
+                        time.sleep(0.25)
+                # 3. 清理仍残留的桌面版子进程
+                rem2 = desktop_pids()
+                if rem2:
+                    cmd_f = ["taskkill", "/F"]
+                    for p in rem2:
+                        cmd_f += ["/PID", str(p)]
+                    rf = subprocess.run(cmd_f, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                        timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+                    if rf.returncode != 0 and desktop_pids():
+                        log(f"quit_desktop force kill returned {rf.returncode}: {(rf.stderr or rf.stdout).strip()[:200]}")
+                t1 = now()
+                while desktop_pids() and now() - t1 < max(12, timeout - 9):
+                    time.sleep(0.3)
+            leftover = desktop_pids()
+            if leftover:
+                raise RuntimeError(
+                    f"Claude 桌面版未能完全退出（残留进程 {len(leftover)} 个），请先从右下角系统托盘右键完全退出 Claude 后重试。"
+                )
+        # 无论起初是否检测到进程，均校验 Cookies/WAL/SHM 未被占用（G06）
+        _win_wait_cookies_unlocked(timeout=8.0)
+        if pids:
+            time.sleep(0.6)
+        return
+    if not desktop_pids():
         return
     subprocess.run(["osascript", "-e", f'tell application id "{BUNDLE_ID}" to quit'], capture_output=True, timeout=30)
     t0 = now()
@@ -707,7 +1421,25 @@ def quit_desktop(timeout: int = 40) -> None:
 def launch_desktop() -> None:
     if FAKE_DESKTOP:
         return
-    subprocess.run(["open", "-b", BUNDLE_ID], capture_output=True)
+    if IS_WIN:
+        msix = _win_find_msix_info()
+        if msix and msix.get("aumid"):
+            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{msix['aumid']}"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        local = pathlib.Path(os.environ.get("LOCALAPPDATA", str(HOME / "AppData/Local")))
+        upd = local / "AnthropicClaude" / "Update.exe"
+        if upd.exists():
+            subprocess.Popen([str(upd), "--processStart", "claude.exe"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        for exe in (local / "AnthropicClaude" / "claude.exe", local / "Programs" / "claude" / "Claude.exe"):
+            if exe.exists():
+                subprocess.Popen([str(exe)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+        raise RuntimeError("未找到本机 Claude 桌面版启动入口（MSIX 或传统安装均未检测到）。")
+    subprocess.run(["open", "-b", BUNDLE_ID], capture_output=True, check=True)
 
 
 def _newest_any_transcript(cfg: dict) -> float:
@@ -797,7 +1529,20 @@ def last_transcript_write(cfg: dict) -> float:
 
 
 def user_idle_seconds():
-    """距离你上次碰键盘/鼠标过了多少秒（IOHIDSystem 的 HIDIdleTime）；读不到返回 None。"""
+    """距离你上次碰键盘/鼠标过了多少秒（macOS IOHIDSystem / Windows GetLastInputInfo）；读不到返回 None。"""
+    if IS_WIN:
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetTickCount.restype = wintypes.DWORD
+            lii = _LASTINPUTINFO()
+            lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+            if not user32.GetLastInputInfo(ctypes.byref(lii)):
+                return None
+            elapsed_ms = (kernel32.GetTickCount() - lii.dwTime) & 0xFFFFFFFF
+            return elapsed_ms / 1000.0
+        except Exception:
+            return None
     try:
         out = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], capture_output=True, text=True,
                              timeout=5).stdout
@@ -860,53 +1605,256 @@ def desktop_org_hint():
     return {"org": last.get("org"), "t": last.get("t", 0) / 1000}
 
 
-def current_desktop_profile(cfg: dict, st: dict):
-    uid = desktop_account_uuid()
+def _resolve_live_identity(cfg: dict) -> dict:
+    """统一读取并解析实时桌面版 config.json 身份（单一判定入口，禁止用过期状态或首个账号掩盖歧义）。
+
+    返回 status:
+      - 'matched': 存在唯一匹配的账号且具有 OAuth token
+      - 'unmanaged': 有有效登录但未绑定在 cfg['accounts'] 中
+      - 'ambiguous_duplicate': 多个配置账号共享同一 UUID，无法可靠区分
+      - 'missing_token': 有 lastKnownAccountUuid 但缺少 OAuth token
+      - 'logged_out': 未登录
+      - 'corrupt_config': config.json 损坏或格式异常
+      - 'no_desktop_data': config.json 不存在
+    """
+    cfg_p = desktop_config_path()
+    if not cfg_p.exists():
+        return {"status": "no_desktop_data", "account": None, "uuid": None,
+                "error": f"未找到 Claude 桌面版数据文件（{cfg_p}）"}
+    try:
+        conf = read_json(cfg_p, {})
+    except RuntimeError as e:
+        return {"status": "corrupt_config", "account": None, "uuid": None,
+                "error": f"读取桌面版 config.json 失败：{e}"}
+    if not isinstance(conf, dict):
+        return {"status": "corrupt_config", "account": None, "uuid": None,
+                "error": "桌面版 config.json 不是有效 JSON 对象"}
+    uid = conf.get("lastKnownAccountUuid")
+    has_tok = any(conf.get(k) for k in TOKEN_KEYS)
     if not uid:
-        return None
+        return {"status": "logged_out", "account": None, "uuid": None, "error": ""}
+    if not has_tok:
+        return {"status": "missing_token", "account": None, "uuid": uid,
+                "error": "检测到账号记录但缺少 OAuth 登录信息（可能已退出登录或正处于切换中间态）"}
     matches = [a["name"] for a in cfg["accounts"] if a.get("account_uuid") == uid]
     if len(matches) == 1:
-        return matches[0]
+        return {"status": "matched", "account": matches[0], "uuid": uid, "error": ""}
     if len(matches) > 1:
-        org = desktop_org_hint()
-        by_org = [a["name"] for a in cfg["accounts"] if a.get("account_uuid") == uid and a.get("org_uuid") == org]
-        if len(by_org) == 1:
-            return by_org[0]
-        if st.get("desktop_current") in matches:
-            return st["desktop_current"]
-        return matches[0]
-    return None
+        return {"status": "ambiguous_duplicate", "account": None, "uuid": uid,
+                "matches": matches,
+                "error": f"多个配置账号绑定了同一 UUID（{', '.join(matches)}），无法可靠区分"}
+    return {"status": "unmanaged", "account": None, "uuid": uid, "error": ""}
 
 
-def save_profile(name: str, account_uuid_expected: str | None = None) -> None:
-    """把桌面版当前登录存成快照。调用前 App 必须已退出。"""
-    conf = read_json(desktop_config_path(), {}) or {}
-    if not conf.get("oauth:tokenCacheV2") and not conf.get("oauth:tokenCache"):
-        raise RuntimeError("桌面版当前没有登录")
-    if account_uuid_expected and conf.get("lastKnownAccountUuid") != account_uuid_expected:
-        raise RuntimeError("桌面版当前登录的账号和要保存的账号对不上")
+def current_desktop_profile(cfg: dict, st: dict):
+    ident = _resolve_live_identity(cfg)
+    return ident["account"] if ident["status"] == "matched" else None
+
+
+def cookie_session_health(db: pathlib.Path) -> dict:
+    """严格检查 Cookies 数据库中是否存在有效未过期的 claude.ai 登录 Cookie（sessionKey / sessionKeyV3）。
+
+    返回 status:
+      - 'valid': 包含未过期的 sessionKey / sessionKeyV3
+      - 'expired': 有 sessionKey 但已过期
+      - 'missing_session_key': 有 claude.ai Cookie 但缺少 sessionKey（未登录或尚未落盘）
+      - 'locked': 文件被进程独占锁定
+      - 'missing': Cookies 文件不存在
+      - 'corrupt': 数据库读取或结构异常
+      - 'unknown': 数据库为空或不含 claude.ai Cookie
+    """
+    import sqlite3
+    if not db.exists():
+        return {"status": "missing", "has_session_key": False, "expires_at": None, "reason": "Cookies 文件不存在"}
+    CDUO.mkdir(parents=True, exist_ok=True)
+    tmp = CDUO / f".cookies-health.{os.getpid()}.{time.time_ns()}"
+    try:
+        shutil.copy2(db, tmp)
+    except PermissionError:
+        return {"status": "locked", "has_session_key": None, "expires_at": None, "reason": "Cookies 被桌面版独占锁定"}
+    except OSError as e:
+        if getattr(e, "winerror", None) in (32, 33):
+            return {"status": "locked", "has_session_key": None, "expires_at": None, "reason": "Cookies 被桌面版独占锁定"}
+        return {"status": "corrupt", "has_session_key": None, "expires_at": None, "reason": f"无法读取 Cookies：{e}"}
+    try:
+        con = sqlite3.connect(str(tmp))
+        try:
+            cols = {r[1] for r in con.execute("pragma table_info(cookies)")}
+            if not {"host_key", "name"} <= cols:
+                return {"status": "corrupt", "has_session_key": None, "expires_at": None, "reason": "Cookies 表结构异常"}
+            has_exp = "expires_utc" in cols
+            q = ("select host_key, name, expires_utc from cookies where host_key like '%claude.ai'"
+                 if has_exp else "select host_key, name, 0 from cookies where host_key like '%claude.ai'")
+            rows = con.execute(q).fetchall()
+        finally:
+            con.close()
+    except Exception as e:
+        return {"status": "corrupt", "has_session_key": None, "expires_at": None, "reason": f"Cookies 数据库异常：{e}"}
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    if not rows:
+        return {"status": "unknown", "has_session_key": False, "expires_at": None, "reason": "Cookies 中没有 claude.ai 登录记录"}
+    sess_rows = [r for r in rows if r[1] in ("sessionKey", "sessionKeyV3")]
+    if sess_rows:
+        exps = []
+        for r in sess_rows:
+            if r[2]:
+                u = r[2] / 1e6 - 11644473600
+                if 0 < u < 4e9:
+                    exps.append(u)
+        best_exp = max(exps) if exps else None
+        if best_exp and best_exp <= now():
+            return {"status": "expired", "has_session_key": True, "expires_at": best_exp,
+                    "reason": "sessionKey 登录 Cookie 已过期，需要重新登录并保存快照"}
+        return {"status": "valid", "has_session_key": True, "expires_at": best_exp, "reason": ""}
+    return {"status": "missing_session_key", "has_session_key": False, "expires_at": None,
+            "reason": "Cookies 中缺少 sessionKey（登录态尚未落盘或仍停留在未登录状态）"}
+
+
+def profile_health(name: str, expected_uuid: str | None = None) -> dict:
+    """检查已保存桌面快照的完整性、UUID 一致性与登录 Cookie 健康状态。"""
     d = profile_dir(name)
-    tmp, old = d.with_name(f".{name}.tmp"), d.with_name(f".{name}.old")
-    shutil.rmtree(tmp, ignore_errors=True)
+    oa_p = d / "oauth.json"
+    if not oa_p.exists():
+        return {"status": "missing", "has_session_key": False, "reason": "尚未保存桌面版快照"}
+    try:
+        snap = read_json(oa_p, None)
+    except RuntimeError as e:
+        return {"status": "corrupt", "has_session_key": None, "reason": f"快照配置损坏：{e}"}
+    if not isinstance(snap, dict) or not any(snap.get(k) for k in TOKEN_KEYS):
+        return {"status": "corrupt", "has_session_key": False, "reason": "快照缺少登录凭据字段"}
+    snap_uid = snap.get("lastKnownAccountUuid")
+    if expected_uuid and snap_uid and snap_uid != expected_uuid:
+        return {"status": "uuid_mismatch", "has_session_key": None,
+                "reason": f"快照内账号 UUID 与配置不一致（{snap_uid[:8]} ≠ {expected_uuid[:8]}）"}
+    if expected_uuid and not snap_uid:
+        return {"status": "corrupt", "has_session_key": None, "reason": "快照缺少账号 UUID"}
+    h = cookie_session_health(d / "Cookies")
+    h["account_uuid"] = snap_uid
+    return h
+
+
+def _copy_storage_dir(src: pathlib.Path, dst: pathlib.Path) -> None:
+    """原子化复制 Chromium LevelDB 存储目录（Local Storage / Session Storage）：先复制至临时目录再替换，失败不破坏目标。"""
+    if not src.is_dir():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.cduo-tmp-{os.getpid()}-{time.time_ns()}")
+    old = dst.with_name(f".{dst.name}.cduo-old-{os.getpid()}-{time.time_ns()}")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    try:
+        shutil.copytree(src, tmp, ignore=shutil.ignore_patterns("LOCK", "*.lock", "*.tmp"))
+        if dst.exists():
+            _atomic_replace(dst, old)
+        try:
+            _atomic_replace(tmp, dst)
+        except Exception:
+            if old.exists() and not dst.exists():
+                with contextlib.suppress(OSError):
+                    _atomic_replace(old, dst)
+            raise
+        if old.exists():
+            shutil.rmtree(old)
+    except Exception:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                shutil.rmtree(tmp)
+        raise
+
+
+def _remove_storage_dir(dst: pathlib.Path) -> None:
+    if dst.exists():
+        shutil.rmtree(dst)
+
+
+def save_profile(name: str, account_uuid_expected: str | None = None, strict_cookies: bool = False) -> None:
+    """把桌面版当前登录存成快照（oauth.json + Cookies + Local/Session Storage）。调用前 App 必须已退出。"""
+    conf = read_json(desktop_config_path(), {}) or {}
+    if not isinstance(conf, dict):
+        raise RuntimeError("桌面版 config.json 格式异常，无法保存快照")
+    if not any(conf.get(k) for k in TOKEN_KEYS):
+        raise RuntimeError("桌面版当前没有登录信息")
+    live_uid = conf.get("lastKnownAccountUuid")
+    if account_uuid_expected and live_uid != account_uuid_expected:
+        raise RuntimeError("桌面版当前登录的账号与要保存的账号 UUID 不一致，已拒绝覆盖快照")
+    if strict_cookies and not live_uid:
+        raise RuntimeError("桌面版 config.json 缺少账号 UUID，无法严格保存快照")
+
+    d = profile_dir(name)
+    cdir = cookie_dir()
+    live_health = cookie_session_health(cdir / "Cookies")
+    prev_health = cookie_session_health(d / "Cookies") if (d / "Cookies").exists() else {"status": "missing"}
+    st_live = live_health["status"]
+
+    if strict_cookies and st_live != "valid":
+        raise RuntimeError(
+            f"无法保存【{name}】的快照：{live_health.get('reason') or st_live}。\n"
+            "请确认已在 Claude 桌面版进入聊天主界面，右键右下角 Claude 系统托盘图标点「退出 / Quit」等待完全退出后再试。"
+        )
+    if not strict_cookies and st_live != "valid":
+        # G05: 自动保存无法确认完整时，禁止把新 oauth.json 与旧 Cookies/web_storage 拼成混合快照；直接保留整份旧快照
+        if prev_health["status"] == "valid":
+            log(f"save_profile({name}): live Cookies status={st_live}; keeping entire previous valid snapshot untouched")
+            return
+        raise RuntimeError(f"无法确认当前桌面版登录完整性（{live_health.get('reason') or st_live}），已跳过保存以防损坏快照")
+
+    tmp = d.with_name(f".{name}.tmp")
+    old = d.with_name(f".{name}.old")
+    if tmp.exists():
+        shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
-    os.chmod(tmp, 0o700)
-    write_json(tmp / "oauth.json", {k: conf[k] for k in DESKTOP_KEYS if k in conf})
-    for fn in COOKIE_FILES:
-        src = APP_SUPPORT / fn
-        if src.exists():
-            shutil.copy2(src, tmp / fn)
-            os.chmod(tmp / fn, 0o600)
-    write_json(tmp / "meta.json", {"saved_at": now(), "account_uuid": conf.get("lastKnownAccountUuid")})
-    # 新快照完整写好之后再整个换上去：中途出错，旧快照原封不动
-    shutil.rmtree(old, ignore_errors=True)
-    if d.exists():
-        os.replace(d, old)
-    os.replace(tmp, d)
-    shutil.rmtree(old, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, 0o700)
+
+    try:
+        write_json(tmp / "oauth.json", {k: conf[k] for k in DESKTOP_KEYS if k in conf})
+
+        for fn in COOKIE_FILES:
+            src = cdir / fn
+            if src.exists():
+                shutil.copy2(src, tmp / fn)
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp / fn, 0o600)
+
+        ws_root = tmp / "web_storage"
+        for sname in WEB_STORAGE_DIRS:
+            src_ws = APP_SUPPORT / sname
+            if src_ws.is_dir():
+                _copy_storage_dir(src_ws, ws_root / sname)
+
+        write_json(tmp / "meta.json", {
+            "saved_at": now(),
+            "account_uuid": live_uid,
+            "cookie_status": live_health.get("status"),
+            "has_web_storage": ws_root.is_dir(),
+        })
+
+        # 新快照完整写好后再原子替换，失败时立刻恢复旧快照
+        if old.exists():
+            shutil.rmtree(old)
+        had_old = d.exists()
+        if had_old:
+            _atomic_replace(d, old)
+        try:
+            _atomic_replace(tmp, d)
+        except Exception:
+            if had_old and old.exists() and not d.exists():
+                with contextlib.suppress(OSError):
+                    _atomic_replace(old, d)
+            raise
+        if old.exists():
+            shutil.rmtree(old)
+    except Exception:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                shutil.rmtree(tmp)
+        raise
 
 
 # ── 固定组织：Claude 用 lastActiveOrg cookie 记住上次的组织 ──
-# cookie 是加密的，但同一台机器上"同一个组织"的密文完全相同（固定 IV），
+# cookie 是加密的，但同一台机器上"同一个组织"的密文都能被本机 Local State / 钥匙串解密成同一明文，
 # 所以只要从一份"正处于该组织"的登录里记下密文，就能写进任何账号的 Cookies。
 
 ORG_COOKIES = CDUO / "org-cookies.json"
@@ -914,8 +1862,14 @@ ORG_COOKIES = CDUO / "org-cookies.json"
 
 def _org_cookie_row(db: pathlib.Path):
     import sqlite3
-    tmp = CDUO / f".cookies-read.{os.getpid()}"
-    shutil.copy2(db, tmp)
+    if not db.exists():
+        return None
+    CDUO.mkdir(parents=True, exist_ok=True)
+    tmp = CDUO / f".cookies-read.{os.getpid()}.{time.time_ns()}"
+    try:
+        shutil.copy2(db, tmp)
+    except PermissionError:
+        return None
     try:
         con = sqlite3.connect(str(tmp))
         con.row_factory = sqlite3.Row
@@ -949,11 +1903,11 @@ def current_desktop_org():
 
 
 def learn_org_cookie(org_uuid: str) -> bool:
-    row = _org_cookie_row(APP_SUPPORT / "Cookies")
+    row = _org_cookie_row(cookie_db_path())
     if not row:
         return False
-    # macOS 上 Chromium 的 cookie 密文以 "v10" 开头。不是这个格式，说明加密方式变了，不能照搬到别的登录里
-    if not row["encrypted_value"].startswith(("763130", "763131")):
+    # Chromium 的 cookie 密文在 macOS/Windows 上以 "v10" / "v11" / "v20" 开头
+    if not row["encrypted_value"].startswith(("763130", "763131", "763230")):
         log(f"org cookie for {org_uuid[:8]} uses an unknown encryption format; not learning it")
         return False
     m = read_json(ORG_COOKIES, {}) or {}
@@ -993,98 +1947,200 @@ def pin_org_for(cfg: dict, name: str) -> None:
     a = next((x for x in cfg["accounts"] if x["name"] == name), None)
     if cfg.get("pin_org", True) and a and a.get("org_uuid"):
         try:
-            if apply_org_cookie(APP_SUPPORT / "Cookies", a["org_uuid"]):
+            if apply_org_cookie(cookie_db_path(), a["org_uuid"]):
                 log(f"pinned org {a['org_uuid'][:8]} for {name}")
         except Exception as e:   # 固定失败不影响换号
             log(f"pin org failed for {name}: {e}")
 
 
-def restore_profile(name: str) -> None:
+def restore_profile(name: str, expected_account_uuid: str | None = None, require_valid_cookies: bool = True) -> None:
     d = profile_dir(name)
     snap = read_json(d / "oauth.json", None)
-    if not snap:
-        raise RuntimeError(f"{name} 没有桌面版登录快照，先运行 cduo capture {name}")
+    if not isinstance(snap, dict) or not snap:
+        raise RuntimeError(f"【{name}】没有桌面版登录快照，请先登录后保存快照。")
     if not any(snap.get(k) for k in TOKEN_KEYS):
-        raise RuntimeError(f"{name} 的桌面版登录快照里没有登录信息，请在 Claude 里登录它后重新保存：cduo capture {name}")
+        raise RuntimeError(f"【{name}】的桌面版快照缺少登录凭据字段，请重新登录并保存快照。")
+    snap_uid = snap.get("lastKnownAccountUuid")
+    if expected_account_uuid and snap_uid != expected_account_uuid:
+        raise RuntimeError(
+            f"【{name}】快照内的账号 UUID（{str(snap_uid or '空')[:8]}）与配置不一致（{expected_account_uuid[:8]}），已拒绝切换以防串号。"
+        )
+    h = cookie_session_health(d / "Cookies")
+    bad_states = ("missing_session_key", "expired", "locked", "corrupt")
+    if require_valid_cookies:
+        if h["status"] != "valid":
+            raise RuntimeError(
+                f"【{name}】的桌面版快照不可用：{h.get('reason') or h['status']}。\n请重新登录并保存快照。"
+            )
+    elif h["status"] in bad_states:
+        raise RuntimeError(f"【{name}】的桌面版快照不可用：{h.get('reason') or h['status']}。")
+
     path = desktop_config_path()
     conf = read_json(path, {}) or {}
+    if not isinstance(conf, dict):
+        raise RuntimeError("桌面版 config.json 格式异常，无法写入目标账号。")
     for k in DESKTOP_KEYS:
         if k in snap:
             conf[k] = snap[k]
         else:
             conf.pop(k, None)
+    for ck in CLEAR_CACHE_CONFIG_KEYS:
+        conf.pop(ck, None)
     write_json(path, conf, mode=0o644, indent=2)
+
+    cdir = cookie_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
     for fn in COOKIE_FILES:
-        src, dst = d / fn, APP_SUPPORT / fn
+        src, dst = d / fn, cdir / fn
         if src.exists():
-            shutil.copy2(src, dst)
+            tmp_ck = dst.with_name(f".{dst.name}.cduo-tmp-{os.getpid()}-{time.time_ns()}")
+            shutil.copy2(src, tmp_ck)
+            _atomic_replace(tmp_ck, dst)
         elif dst.exists():
             dst.unlink()
+    for fn in COOKIE_EXTRA_CLEAN:
+        fp = cdir / fn
+        if fp.exists():
+            fp.unlink()
+
+    ws_src = d / "web_storage"
+    for sname in WEB_STORAGE_DIRS:
+        live_ws = APP_SUPPORT / sname
+        snap_ws = ws_src / sname
+        if snap_ws.is_dir():
+            _copy_storage_dir(snap_ws, live_ws)
+        elif live_ws.is_dir() and IS_WIN:
+            # 旧版快照没有 web_storage 时清掉上一账号的 Local/Session Storage 避免前端状态残留
+            _remove_storage_dir(live_ws)
 
 
 def clear_desktop_login() -> None:
     path = desktop_config_path()
     conf = read_json(path, {}) or {}
-    for k in DESKTOP_KEYS:
+    if not isinstance(conf, dict):
+        raise RuntimeError("桌面版 config.json 格式异常，无法清空登录。")
+    for k in DESKTOP_KEYS + CLEAR_CACHE_CONFIG_KEYS:
         conf.pop(k, None)
     write_json(path, conf, mode=0o644, indent=2)
-    for fn in COOKIE_FILES:
-        with contextlib.suppress(FileNotFoundError):
-            (APP_SUPPORT / fn).unlink()
+    dirs = {cookie_dir(), APP_SUPPORT}
+    for d in dirs:
+        for fn in COOKIE_FILES + COOKIE_EXTRA_CLEAN:
+            fp = d / fn
+            if fp.exists():
+                fp.unlink()
+    for sname in WEB_STORAGE_DIRS:
+        _remove_storage_dir(APP_SUPPORT / sname)
 
 
-def backup_desktop(tag: str) -> pathlib.Path:
+def backup_desktop(tag: str, prune: bool = True, keep_paths: set | None = None) -> pathlib.Path:
     stamp = f"{dt.datetime.now():%Y%m%d-%H%M%S}"
     dest, n = BACKUP / f"{stamp}-{tag}", 1
     while dest.exists():            # 同一秒里备份了两次：别把上一份覆盖掉
         n += 1
         dest = BACKUP / f"{stamp}-{tag}-{n}"
     dest.mkdir(parents=True)
-    os.chmod(dest, 0o700)
-    for fn in ("config.json",) + COOKIE_FILES:
-        src = APP_SUPPORT / fn
-        if src.exists():
-            shutil.copy2(src, dest / fn)
-    _prune_backups()
+    with contextlib.suppress(OSError):
+        os.chmod(dest, 0o700)
+    try:
+        cfg_src = APP_SUPPORT / "config.json"
+        if cfg_src.exists():
+            shutil.copy2(cfg_src, dest / "config.json")
+        cdir = cookie_dir()
+        for fn in COOKIE_FILES:
+            src = cdir / fn
+            if src.exists():
+                shutil.copy2(src, dest / fn)
+        saved_ws = []
+        for sname in WEB_STORAGE_DIRS:
+            src_ws = APP_SUPPORT / sname
+            if src_ws.is_dir():
+                _copy_storage_dir(src_ws, dest / "web_storage" / sname)
+                saved_ws.append(sname)
+        write_json(dest / "backup_meta.json", {"created_at": now(), "tag": tag, "web_storage": saved_ws})
+    except Exception:
+        with contextlib.suppress(OSError):
+            shutil.rmtree(dest)
+        raise
+    if prune:
+        _prune_backups(keep_paths=keep_paths)
     return dest
 
 
-def _prune_backups() -> None:
-    """登录备份、会话列表备份各保留最近 BACKUP_KEEP 份。分开数，会话备份再多也不会把登录备份挤掉。"""
+def _prune_backups(keep_paths: set | None = None) -> None:
+    """登录备份、会话列表备份各保留最近 BACKUP_KEEP 份；恢复操作期间显式保护正在读取的源备份。"""
     if not BACKUP.is_dir():
         return
+    protected = {pathlib.Path(p).resolve() for p in (keep_paths or set())}
     dirs = sorted(p for p in BACKUP.iterdir() if p.is_dir() and re.match(r"\d{8}-\d{6}-", p.name))
     sessions = [p for p in dirs if p.name.endswith("-sessions")]
-    logins = [p for p in dirs if not p.name.endswith("-sessions")]
+    logins = [p for p in dirs if not p.name.endswith("-sessions") and "-removed-" not in p.name]
     for group in (sessions, logins):
         for p in group[:-BACKUP_KEEP]:
+            if p.resolve() in protected:
+                continue
             shutil.rmtree(p, ignore_errors=True)
 
 
 def list_desktop_backups() -> list:
-    """桌面版登录备份（旧的在前）。"""
+    """桌面版登录备份（旧的在前，排除会话与已移除快照目录）。"""
     if not BACKUP.is_dir():
         return []
-    return sorted(p for p in BACKUP.iterdir()
-                  if p.is_dir() and not p.name.endswith("-sessions") and (p / "config.json").exists())
+    return sorted(
+        p for p in BACKUP.iterdir()
+        if p.is_dir() and not p.name.endswith("-sessions") and "-removed-" not in p.name
+        and (p / "config.json").exists()
+    )
 
 
 def restore_desktop_backup(src: pathlib.Path) -> None:
-    """把一份备份放回桌面版目录（App 必须已退出）。备份里没有的文件要删掉，免得新旧 Cookies 混在一起。"""
-    for fn in ("config.json",) + COOKIE_FILES:
-        s, d = src / fn, APP_SUPPORT / fn
+    """对称恢复一份备份到桌面版目录（App 必须已退出）。任何复制/删除失败均直接抛错，确保回滚结果真实可信。"""
+    if not src.is_dir():
+        raise RuntimeError(f"备份目录不存在：{src}")
+    cfg_s, cfg_d = src / "config.json", APP_SUPPORT / "config.json"
+    if cfg_s.exists():
+        tmp = cfg_d.with_name(f".{cfg_d.name}.cduo-restore")
+        shutil.copy2(cfg_s, tmp)
+        _atomic_replace(tmp, cfg_d)
+    elif cfg_d.exists():
+        cfg_d.unlink()
+    cdir = cookie_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    for fn in COOKIE_FILES:
+        s, d = src / fn, cdir / fn
         if s.exists():
             tmp = d.with_name(f".{d.name}.cduo-restore")
             shutil.copy2(s, tmp)
-            os.replace(tmp, d)
-        else:
-            with contextlib.suppress(FileNotFoundError):
-                d.unlink()
+            _atomic_replace(tmp, d)
+        elif d.exists():
+            d.unlink()
+    for fn in COOKIE_EXTRA_CLEAN:
+        fp = cdir / fn
+        if fp.exists():
+            fp.unlink()
+    ws_bk = src / "web_storage"
+    for sname in WEB_STORAGE_DIRS:
+        s_ws = ws_bk / sname
+        d_ws = APP_SUPPORT / sname
+        if s_ws.is_dir():
+            _copy_storage_dir(s_ws, d_ws)
+        elif d_ws.is_dir():
+            _remove_storage_dir(d_ws)
 
 
 # ── 兼容性检查：cduo 依赖桌面版没有公开的文件结构，动手前先确认还是认识的样子 ──
 
 def desktop_app_version():
+    if IS_WIN:
+        msix = _win_find_msix_info()
+        if msix and msix.get("version"):
+            return msix["version"]
+        local = pathlib.Path(os.environ.get("LOCALAPPDATA", str(HOME / "AppData/Local")))
+        ac = local / "AnthropicClaude"
+        if ac.is_dir():
+            vers = sorted((p.name[4:] for p in ac.iterdir() if p.is_dir() and p.name.startswith("app-")), reverse=True)
+            if vers:
+                return vers[0]
+        return None
     for base in ("/Applications", str(HOME / "Applications")):
         p = pathlib.Path(base) / "Claude.app/Contents/Info.plist"
         try:
@@ -1095,10 +2151,10 @@ def desktop_app_version():
 
 
 def _cookie_columns(db: pathlib.Path):
-    """Cookies 数据库 cookies 表的列名；读不了返回 None。读的是副本，不碰原文件。"""
+    """Cookies 数据库 cookies 表的列名；被系统独占锁定返回 'LOCKED'，其他读取失败返回 None。"""
     import sqlite3
     CDUO.mkdir(parents=True, exist_ok=True)
-    tmp = CDUO / f".cookies-schema.{os.getpid()}"
+    tmp = CDUO / f".cookies-schema.{os.getpid()}.{time.time_ns()}"
     try:
         shutil.copy2(db, tmp)
         con = sqlite3.connect(str(tmp))
@@ -1106,33 +2162,40 @@ def _cookie_columns(db: pathlib.Path):
             return [r[1] for r in con.execute("pragma table_info(cookies)")]
         finally:
             con.close()
+    except PermissionError:
+        return "LOCKED"
     except Exception:
         return None
     finally:
         tmp.unlink(missing_ok=True)
 
 
-def desktop_compat_problems() -> list:
-    """桌面版的登录文件还是不是 cduo 认识的样子。返回问题列表；空列表 = 可以放心动手。"""
+def desktop_compat_problems(allow_locked: bool = True) -> list:
+    """检查桌面版登录文件结构是否可识别。区分配置文件损坏、缺失登录凭据、文件占用、数据库损坏与表结构变更。"""
     probs = []
     p = desktop_config_path()
     if p.exists():
         try:
             conf = read_json(p, {})
         except RuntimeError as e:
-            return [f"读不了桌面版的 config.json（{e}）"]
+            return [f"读取桌面版 config.json 失败（{e}）"]
         if not isinstance(conf, dict):
-            return ["桌面版的 config.json 不是预期的格式"]
+            return ["桌面版 config.json 格式异常（非 JSON 对象）"]
         if conf.get("lastKnownAccountUuid") and not any(conf.get(k) for k in TOKEN_KEYS):
-            probs.append("config.json 里找不到登录信息（oauth:tokenCache）：桌面版可能已退出登录，"
-                         "也可能是 Claude 更新后换了登录的存法")
-    db = APP_SUPPORT / "Cookies"
+            probs.append(
+                "config.json 有账号记录但缺少登录信息（oauth:tokenCache / oauth:tokenCacheV2）："
+                "桌面版可能已退出登录、正处于登录切换中间态，或新版本改变了存储方式"
+            )
+    db = cookie_db_path()
     if db.exists():
         cols = _cookie_columns(db)
-        if cols is None:
-            probs.append("读不了桌面版的 Cookies 数据库")
+        if cols == "LOCKED":
+            if not allow_locked or not (IS_WIN and desktop_pids()):
+                probs.append("Cookies 数据库被占用，无法读取")
+        elif cols is None:
+            probs.append("无法读取或解析桌面版 Cookies 数据库")
         elif not {"host_key", "name", "encrypted_value"} <= set(cols):
-            probs.append("桌面版 Cookies 数据库的表结构变了")
+            probs.append("桌面版 Cookies 数据库的表结构发生变化")
     return probs
 
 
@@ -1255,10 +2318,11 @@ def sync_sessions(dry: bool = False, verbose: bool = False, missing_only: bool =
 
 
 def _write_pointer(target: pathlib.Path, data: dict) -> None:
-    tmp = target.with_name(f".{target.name}.cduo.tmp")
+    tmp = target.with_name(f".{target.name}.cduo.tmp.{os.getpid()}.{time.time_ns()}")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, target)
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, 0o600)
+    _atomic_replace(tmp, target)
 
 
 # ───────────────────────── 调度：EDF 推荐 + 错峰预热 ─────────────────────────
@@ -1848,111 +2912,792 @@ def pick_target(cfg: dict, st: dict, exclude=None):
 def spawn_detached(args: list) -> None:
     LOGDIR.mkdir(parents=True, exist_ok=True)
     _rotate(LOGDIR / "switch.log")
-    out = open(LOGDIR / "switch.log", "a")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_")}
-    subprocess.Popen([sys.executable, os.path.abspath(__file__)] + args, stdin=subprocess.DEVNULL,
-                     stdout=out, stderr=out, start_new_session=True, env=env, cwd=str(HOME))
+    env = {k: v for k, v in os.environ.items() if not (k.upper() if IS_WIN else k).startswith("CLAUDE_CODE_")}
+    if IS_WIN and getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--cli"] + args
+    else:
+        exe = sys.executable
+        if IS_WIN:
+            pyw = pathlib.Path(sys.executable).with_name("pythonw.exe")
+            if pyw.exists():
+                exe = str(pyw)
+        cmd = [exe, os.path.abspath(__file__)] + args
+    with open(LOGDIR / "switch.log", "a", encoding="utf-8") as out:
+        if IS_WIN:
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=out, creationflags=flags, close_fds=True, env=env, cwd=str(HOME))
+        else:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=out, start_new_session=True, env=env, cwd=str(HOME))
+
+
+def _maybe_learn_org_cookie_unlocked(cfg: dict, acct_name: str | None) -> None:
+    """桌面版已关闭、Cookies 已解锁时，顺手学习当前账号主组织的 cookie（Windows 运行时文件被锁，这里补齐）。"""
+    if not acct_name:
+        return
+    a = next((x for x in cfg["accounts"] if x["name"] == acct_name), None)
+    if not a or not a.get("org_uuid"):
+        return
+    if a["org_uuid"] in (read_json(ORG_COOKIES, {}) or {}):
+        return
+    with contextlib.suppress(Exception):
+        if current_desktop_org() == a["org_uuid"] and learn_org_cookie(a["org_uuid"]):
+            log(f"learned org cookie (unlocked) for {a.get('org_name')}")
+
+
+def _verify_active_identity(expected_uuid: str | None, timeout: float = 5.0) -> tuple[str, str]:
+    """在 Claude 桌面版启动后核对 config.json 中的账号标识是否仍与目标一致且未被清空。
+
+    返回 (status, detail):
+      - 'confirmed': 进程在线（或 FAKE_DESKTOP 模式）且 UUID + token 稳定存在
+      - 'needs_login': UUID 或 OAuth token 被清空
+      - 'mismatch': UUID 变为其他账号
+      - 'pending_confirm': 文件暂不可读或进程异常提前退出，无法确认身份
+    """
+    if not expected_uuid:
+        return "pending_confirm", "目标账号未记录 UUID，请在 Claude 窗口中确认实际账号"
+    deadline = now() + (0.0 if FAKE_DESKTOP else max(0.0, timeout))
+    while True:
+        try:
+            conf = read_json(desktop_config_path(), {})
+        except RuntimeError as e:
+            if not FAKE_DESKTOP and now() < deadline:
+                time.sleep(0.4)
+                continue
+            return "pending_confirm", f"暂无法读取 Claude 配置（{e}），请稍候点击「重新检测」确认"
+        if not isinstance(conf, dict):
+            return "pending_confirm", "Claude 配置格式异常，无法确认账号身份"
+        live_uid = conf.get("lastKnownAccountUuid")
+        has_tok = any(conf.get(k) for k in TOKEN_KEYS)
+        if not live_uid or not has_tok:
+            return "needs_login", "启动后检测到登录信息已失效或被清空，请在 Claude 窗口重新登录并重新保存快照"
+        if live_uid != expected_uuid:
+            return "mismatch", f"启动后检测到当前账号 UUID（{live_uid[:8]}）与目标账号（{expected_uuid[:8]}）不一致"
+        if FAKE_DESKTOP:
+            return "confirmed", ""
+        if not desktop_pids():
+            return "pending_confirm", "Claude 桌面版进程未能保持运行，请手动打开确认"
+        if now() >= deadline:
+            return "confirmed", ""
+        time.sleep(0.5)
+
+
+UNCONFIRMED_SWITCH_STATES = ("pending_confirm", "written_no_launch", "launch_failed", "launch_timeout")
+REMOVED_DIR = CDUO / "removed"
+
+
+def _new_switch_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def resolve_pending_switch(cfg: dict) -> dict | None:
+    """在用户点击「重新检测」时，在非阻塞锁保护下根据实时运行状态原子更新未确认切换状态（G03/S2）。"""
+    with file_lock("switch", blocking=False) as got_lock:
+        if not got_lock:
+            return (load_state().get("last_switch") if isinstance(load_state().get("last_switch"), dict) else None)
+        st = load_state()
+        last_sw = st.get("last_switch")
+        if not isinstance(last_sw, dict) or last_sw.get("status") not in UNCONFIRMED_SWITCH_STATES:
+            return last_sw
+        orig_id = last_sw.get("id")
+        orig_at = last_sw.get("at")
+        target = last_sw.get("to")
+        ident = _resolve_live_identity(cfg)
+        app_running = bool(desktop_pids())
+
+        new_status = None
+        set_dc = False
+        clear_dc = False
+        if app_running and ident["status"] == "matched" and ident["account"] == target:
+            new_status = "confirmed"
+            set_dc = True
+        elif ident["status"] in ("logged_out", "missing_token"):
+            new_status = "needs_login"
+            clear_dc = True
+        elif ident["status"] == "matched" and ident["account"] != target:
+            new_status = "mismatch"
+            clear_dc = True
+        if not new_status:
+            return last_sw
+
+        def _commit(s):
+            cur_ls = s.get("last_switch")
+            # 提交前再次核对仍为同一笔未确认操作，严禁覆盖更新的切换记录（S2）
+            if (not isinstance(cur_ls, dict)
+                    or cur_ls.get("status") not in UNCONFIRMED_SWITCH_STATES
+                    or cur_ls.get("id") != orig_id
+                    or cur_ls.get("at") != orig_at
+                    or cur_ls.get("to") != target):
+                return
+            ls = dict(cur_ls)
+            ls["status"] = new_status
+            ls["resolved_at"] = now()
+            s["last_switch"] = ls
+            if set_dc:
+                s["desktop_current"] = target
+            elif clear_dc:
+                s.pop("desktop_current", None)
+
+        return update_state(_commit).get("last_switch")
+
+
+def detect_desktop_status(cfg: dict) -> dict:
+    """纯本地只读检测桌面版当前状态与各账号快照健康状态（S01/G04/G09）。"""
+    st = load_state()
+    app_running = bool(desktop_pids())
+    ver = desktop_app_version()
+    ident = _resolve_live_identity(cfg)
+    live_uid = ident["uuid"]
+    live_error = ident["error"]
+    last_sw = st.get("last_switch") if isinstance(st.get("last_switch"), dict) else None
+    last_sw_status = (last_sw or {}).get("status")
+
+    live_account = None
+    if ident["status"] == "matched":
+        live_account = ident["account"]
+        # 若上一次切往该账号的启动未成功或待确认，且 Claude 尚未运行，绝不可标为 active（S01）
+        if (last_sw_status in UNCONFIRMED_SWITCH_STATES and last_sw.get("to") == live_account and not app_running):
+            live_status = "pending_confirm"
+            live_error = "本地配置已写入该账号，但 Claude 尚未确认启动运行，请手动打开并点击「重新检测」。"
+        elif app_running:
+            live_status = "active"
+        else:
+            live_status = "configured"
+    else:
+        live_status = ident["status"]
+
+    accounts = []
+    for a in cfg["accounts"]:
+        meta_err = ""
+        meta = {}
+        try:
+            mp = profile_dir(a["name"]) / "meta.json"
+            if mp.exists():
+                loaded_m = read_json(mp, {})
+                meta = loaded_m if isinstance(loaded_m, dict) else {}
+        except RuntimeError as e:
+            meta_err = f"元数据损坏：{e}"
+        ph = profile_health(a["name"], expected_uuid=a.get("account_uuid"))
+        snap_status = ph.get("status", "unknown")
+        snap_reason = ph.get("reason", "")
+        if meta_err and snap_status == "valid":
+            snap_reason = meta_err
+        is_matched_acct = (live_account == a["name"])
+        accounts.append({
+            "name": a["name"],
+            "label": a.get("label") or a["name"],
+            "email": a.get("email") or "",
+            "org_name": a.get("org_name") or "",
+            "account_uuid": a.get("account_uuid") or "",
+            "has_profile": has_profile(a["name"]),
+            "snapshot_status": snap_status,
+            "snapshot_reason": snap_reason,
+            "meta_error": meta_err,
+            "cookie_expires_at": ph.get("expires_at"),
+            "saved_at": meta.get("saved_at"),
+            "desktop_current": is_matched_acct and live_status in ("active", "configured"),
+            "desktop_running_active": is_matched_acct and live_status == "active",
+            "desktop_pending_confirm": is_matched_acct and live_status == "pending_confirm",
+        })
+    accounts.sort(key=lambda x: (0 if (x["desktop_current"] or x["desktop_pending_confirm"]) else 1))
+
+    sw = st.get("switching")
+    if sw and now() - sw.get("since", 0) > 120:
+        sw = None
+    return {
+        "cfg": cfg,
+        "accounts": accounts,
+        "live_account": live_account,
+        "live_uuid": live_uid,
+        "live_status": live_status,
+        "live_error": live_error,
+        "app_running": app_running,
+        "app_version": ver,
+        "switching": sw,
+        "last_switch": last_sw,
+        "backup_count": len(list_desktop_backups()),
+        "version": VERSION,
+        "checked_at": now(),
+    }
+
+
+def switch_desktop_account(
+    cfg: dict,
+    target: str,
+    relaunch: bool = True,
+    progress_cb=None,
+    cooldown_sec: float | None = None,
+    verify_timeout: float = 5.0,
+) -> dict:
+    """精简稳健的纯桌面版账号切换状态机（不联网、不改 CLI、不固定组织、不同步会话）。"""
+    def emit(phase_code: str, text: str):
+        update_state(lambda s: s.__setitem__("switching", {"to": target, "phase": phase_code, "text": text, "since": now()}))
+        if progress_cb:
+            progress_cb(phase_code, text)
+
+    def clear_switching():
+        update_state(lambda s: s.__setitem__("switching", None))
+
+    tgt_acct = next((x for x in cfg["accounts"] if x["name"] == target), None)
+    if not tgt_acct:
+        return {"status": "failed", "reason": "unknown_account", "message": f"找不到账号：{target}"}
+    T = lbl(cfg, target)
+
+    if not has_profile(target):
+        return {"status": "failed", "reason": "missing_profile",
+                "message": f"【{T}】还没有桌面版登录快照，请先打开登录向导完成登录并保存。"}
+
+    tgt_health = profile_health(target, expected_uuid=tgt_acct.get("account_uuid"))
+    if tgt_health["status"] != "valid":
+        return {"status": "failed", "reason": tgt_health["status"],
+                "message": f"【{T}】的快照不可用：{tgt_health.get('reason') or tgt_health['status']}。"}
+
+    eff_cooldown = (0.0 if FAKE_DESKTOP else SWITCH_COOLDOWN_SEC) if cooldown_sec is None else float(cooldown_sec)
+
+    with file_lock("switch", blocking=False) as got_lock:
+        if not got_lock:
+            return {"status": "failed", "reason": "busy",
+                    "message": "另一个切换、保存或恢复操作正在进行中，请等待其完成后再试。"}
+
+        st = load_state()
+        last_sw = st.get("last_switch") or {}
+        if eff_cooldown > 0 and last_sw.get("at"):
+            elapsed = now() - float(last_sw["at"])
+            if elapsed < eff_cooldown:
+                wait_s = max(1, int(round(eff_cooldown - elapsed)))
+                return {"status": "failed", "reason": "cooldown",
+                        "message": f"距离上次切换时间过短，Claude 可能尚未稳定，请等待 {wait_s} 秒后再试。"}
+        if last_sw.get("status") in UNCONFIRMED_SWITCH_STATES:
+            if eff_cooldown > 0:
+                return {"status": "failed", "reason": "unconfirmed_previous",
+                        "message": "上一次切换尚未确认完成，请先启动 Claude 并点击「重新检测」确认后再切换。"}
+
+        ident = _resolve_live_identity(cfg)
+        if ident["status"] in ("missing_token", "corrupt_config", "ambiguous_duplicate"):
+            return {"status": "failed", "reason": ident["status"],
+                    "message": f"已取消切换：{ident['error']}"}
+        cur = ident["account"] if ident["status"] == "matched" else None
+        if cur == target and ident["status"] == "matched":
+            clear_switching()
+            running_now = bool(desktop_pids())
+            msg = (
+                f"桌面版当前已经是【{T}】（且具有有效登录信息），无需切换。"
+                if running_now
+                else f"本地配置当前已是【{T}】（Claude 未运行，可直接打开使用）。"
+            )
+            return {"status": "already_active", "running": running_now, "from": cur, "to": target, "message": msg}
+
+        cur_acct = next((x for x in cfg["accounts"] if x["name"] == cur), None) if cur else None
+        problems = desktop_compat_problems(allow_locked=True)
+        if problems:
+            log("switch refused: " + "; ".join(problems))
+            return {"status": "failed", "reason": "compat", "message": "已取消切换：" + "；".join(problems)}
+
+        ver = desktop_app_version()
+        was_running = bool(desktop_pids())
+        bk = None
+        save_warn = ""
+        try:
+            emit("closing", "正在安全关闭 Claude 桌面版…")
+            quit_desktop()
+
+            post_probs = desktop_compat_problems(allow_locked=False)
+            if post_probs:
+                log("switch refused after quit: " + "; ".join(post_probs))
+                if was_running:
+                    with contextlib.suppress(Exception):
+                        launch_desktop()
+                clear_switching()
+                return {"status": "failed", "reason": "compat_after_quit",
+                        "message": "已取消切换（未修改登录文件）：" + "；".join(post_probs)}
+
+            post_ident = _resolve_live_identity(cfg)
+            if post_ident["status"] in ("missing_token", "corrupt_config", "ambiguous_duplicate"):
+                if was_running:
+                    with contextlib.suppress(Exception):
+                        launch_desktop()
+                clear_switching()
+                return {"status": "failed", "reason": post_ident["status"],
+                        "message": f"关闭后检测到桌面状态异常，已取消切换：{post_ident['error']}"}
+            if cur and post_ident["account"] != cur:
+                if was_running:
+                    with contextlib.suppress(Exception):
+                        launch_desktop()
+                clear_switching()
+                return {
+                    "status": "failed",
+                    "reason": "current_mismatch",
+                    "message": "关闭后检测到桌面版当前账号与预期不一致，已中止切换以防覆盖错误快照。",
+                }
+            if not cur and post_ident["status"] == "unmanaged":
+                if was_running:
+                    with contextlib.suppress(Exception):
+                        launch_desktop()
+                clear_switching()
+                return {
+                    "status": "failed",
+                    "reason": "unmanaged_login",
+                    "message": "桌面版当前登录的账号尚未添加到 Cduo，为免丢失登录已取消切换。请先添加并保存当前账号。",
+                }
+
+            emit("backing_up", "正在创建切换前本地备份…")
+            try:
+                bk = backup_desktop(f"to-{target}")
+            except Exception as e:
+                if was_running:
+                    with contextlib.suppress(Exception):
+                        launch_desktop()
+                clear_switching()
+                log(f"switch backup failed: {e}")
+                return {"status": "failed", "reason": "backup_failed", "from": cur, "to": target,
+                        "backup": None, "message": f"切换前备份失败，已中止切换（未改动原登录）：{e}"}
+
+            try:
+                if cur and cur_acct:
+                    emit("saving", f"正在保存【{lbl(cfg, cur)}】最新登录态…")
+                    try:
+                        save_profile(cur, account_uuid_expected=cur_acct.get("account_uuid"), strict_cookies=False)
+                    except Exception as se:
+                        save_warn = f"（提示：原账号自动保存未完成，已保留旧快照：{se}）"
+                        log(f"switch auto-save warning for {cur}: {se}")
+
+                emit("switching", f"正在写入【{T}】登录快照…")
+                restore_profile(target, expected_account_uuid=tgt_acct.get("account_uuid"), require_valid_cookies=True)
+            except Exception as e:
+                rolled = False
+                roll_err = ""
+                if bk:
+                    try:
+                        restore_desktop_backup(bk)
+                        rolled = True
+                    except Exception as e2:
+                        roll_err = str(e2)
+                        log(f"rollback from {bk.name} failed: {e2}")
+                if was_running:
+                    with contextlib.suppress(Exception):
+                        launch_desktop()
+                clear_switching()
+                log(f"switch to {target} failed: {e}" + (" (rolled back)" if rolled else " (rollback failed)"))
+                if rolled:
+                    suffix = "（已自动恢复到切换前的登录状态）"
+                elif bk:
+                    suffix = f"（自动回滚失败：{roll_err}，请尝试在「备份与恢复」中恢复 {bk.name}）"
+                else:
+                    suffix = ""
+                return {"status": "failed", "reason": "write_error", "from": cur, "to": target,
+                        "backup": bk.name if bk else None, "message": f"切换失败：{e}{suffix}"}
+
+            if not relaunch:
+                sw_id = _new_switch_id()
+                update_state(lambda s: (
+                    s.__setitem__("switching", None),
+                    s.pop("desktop_current", None),
+                    s.__setitem__("last_switch", {"id": sw_id, "at": now(), "from": cur, "to": target, "status": "written_no_launch"}),
+                ))
+                log(f"switch {cur} -> {target} written (no relaunch)")
+                return {"status": "pending_confirm", "from": cur, "to": target,
+                        "backup": bk.name if bk else None,
+                        "message": f"已写入【{T}】本地快照（未启动 Claude），启动后请点击「重新检测」确认。{save_warn}"}
+
+            emit("launching", "正在启动 Claude 桌面版…")
+            try:
+                launch_desktop()
+                started = _win_wait_desktop_started(timeout=15.0)
+            except Exception as e:
+                sw_id = _new_switch_id()
+                update_state(lambda s: (
+                    s.__setitem__("switching", None),
+                    s.pop("desktop_current", None),
+                    s.__setitem__("last_switch", {"id": sw_id, "at": now(), "from": cur, "to": target, "status": "launch_failed"}),
+                ))
+                log(f"switch {cur} -> {target} launch failed: {e}")
+                return {"status": "failed", "reason": "launch_failed", "from": cur, "to": target,
+                        "backup": bk.name if bk else None,
+                        "message": f"已写入【{T}】快照，但启动 Claude 失败：{e}。请手动启动并点击「重新检测」确认。{save_warn}"}
+
+            if not started:
+                sw_id = _new_switch_id()
+                update_state(lambda s: (
+                    s.__setitem__("switching", None),
+                    s.pop("desktop_current", None),
+                    s.__setitem__("last_switch", {"id": sw_id, "at": now(), "from": cur, "to": target, "status": "launch_timeout"}),
+                ))
+                log(f"switch {cur} -> {target} launch timed out")
+                return {"status": "pending_confirm", "from": cur, "to": target,
+                        "backup": bk.name if bk else None,
+                        "message": f"已写入【{T}】快照，但未检测到 Claude 进程启动，请手动打开并点击「重新检测」确认。{save_warn}"}
+
+            emit("verifying", f"正在确认 Claude 是否已切换到【{T}】…")
+            v_status, v_detail = _verify_active_identity(
+                tgt_acct.get("account_uuid") or (read_json(profile_dir(target) / "oauth.json", {}) or {}).get("lastKnownAccountUuid"),
+                timeout=verify_timeout,
+            )
+
+            sw_id = _new_switch_id()
+            def record_result(st2):
+                st2["switching"] = None
+                st2["last_switch"] = {"id": sw_id, "at": now(), "from": cur, "to": target, "status": v_status}
+                st2["last_notified"] = None
+                if v_status == "confirmed":
+                    st2["desktop_current"] = target
+                    if ver:
+                        st2["desktop_versions_ok"] = (
+                            [v for v in (st2.get("desktop_versions_ok") or []) if v != ver] + [ver]
+                        )[-10:]
+                elif v_status in ("needs_login", "mismatch"):
+                    st2.pop("desktop_current", None)
+
+            update_state(record_result)
+            log(f"switch {cur} -> {target} result={v_status}" + (f" detail={v_detail}" if v_detail else ""))
+            if v_status == "confirmed":
+                return {
+                    "status": "confirmed",
+                    "from": cur,
+                    "to": target,
+                    "backup": bk.name if bk else None,
+                    "message": f"已启动 Claude 并确认本机登录配置为【{T}】（服务端登录态以 Claude 窗口显示为准）。{save_warn}",
+                }
+            return {
+                "status": v_status,
+                "from": cur,
+                "to": target,
+                "backup": bk.name if bk else None,
+                "message": (v_detail or f"切换结果待确认（{v_status}）。") + save_warn,
+            }
+        except Exception as e:
+            if was_running and not desktop_pids():
+                with contextlib.suppress(Exception):
+                    launch_desktop()
+            clear_switching()
+            log(f"switch {cur} -> {target} aborted: {e}")
+            return {"status": "failed", "reason": "error", "from": cur, "to": target,
+                    "backup": bk.name if bk else None, "message": str(e)}
+
+
+def capture_desktop_account(cfg: dict, name: str, progress_cb=None) -> dict:
+    """严格保存当前桌面版登录为指定账号快照（绝不允许用不同账号 UUID 静默覆盖）。"""
+    a = get_account(cfg, name)
+    T = lbl(cfg, name)
+
+    def emit(phase_code: str, text: str):
+        if progress_cb:
+            progress_cb(phase_code, text)
+
+    with file_lock("switch", blocking=False) as got_lock:
+        if not got_lock:
+            raise RuntimeError("另一个切换、保存或恢复操作正在进行中，请稍候再试。")
+
+        uid_pre = desktop_account_uuid()
+        if not uid_pre:
+            raise RuntimeError("未检测到 Claude 桌面版当前已登录，请先在 Claude 中完成登录。")
+        if a.get("account_uuid") and a["account_uuid"] != uid_pre:
+            other = next((x["name"] for x in cfg["accounts"] if x.get("account_uuid") == uid_pre), None)
+            raise RuntimeError(
+                f"当前桌面版登录账号与【{T}】绑定身份不一致"
+                + (f"（实际为 {lbl(cfg, other)}）" if other else "")
+                + "，已拒绝覆盖快照。"
+            )
+        collision = next((x for x in cfg["accounts"] if x["name"] != name and x.get("account_uuid") == uid_pre), None)
+        if collision:
+            raise RuntimeError(
+                f"当前桌面版登录账号已绑定到【{lbl(cfg, collision['name'])}】，请勿重复保存到【{T}】。"
+            )
+
+        was = bool(desktop_pids())
+        emit("closing", "正在关闭 Claude 桌面版以确保 Cookie 落盘…")
+        quit_desktop()
+
+        try:
+            post_probs = desktop_compat_problems(allow_locked=False)
+            if post_probs:
+                raise RuntimeError("无法保存快照：" + "；".join(post_probs))
+
+            uid_post = desktop_account_uuid()
+            if not uid_post or uid_post != uid_pre:
+                raise RuntimeError("关闭后检测到桌面版登录账号发生变化或已退出，已取消保存。")
+
+            emit("backing_up", "正在创建保存前本地备份…")
+            backup_desktop(f"capture-{name}")
+
+            emit("saving", f"正在校验并保存【{T}】桌面快照…")
+            save_profile(name, account_uuid_expected=uid_post, strict_cookies=True)
+
+            if not a.get("account_uuid"):
+                a["account_uuid"] = uid_post
+                save_config(cfg)
+            update_state(lambda s: s.__setitem__("desktop_current", name))
+        except Exception:
+            if was and not desktop_pids():
+                with contextlib.suppress(Exception):
+                    launch_desktop()
+            raise
+
+        relaunch_err = ""
+        if was or not FAKE_DESKTOP:
+            emit("launching", "正在重新启动 Claude 桌面版…")
+            try:
+                launch_desktop()
+                if not _win_wait_desktop_started(timeout=15.0):
+                    relaunch_err = "未能确认 Claude 自动重启，请手动打开。"
+            except Exception as e:
+                relaunch_err = f"快照已保存，但自动重启 Claude 失败：{e}"
+
+        log(f"captured desktop profile {name}")
+        return {"name": name, "label": T, "account_uuid": uid_post, "relaunch_warning": relaunch_err}
+
+
+def prepare_desktop_login(cfg: dict, name: str, progress_cb=None) -> dict:
+    """保存当前已纳管账号（或备份未纳管账号）后，清空桌面登录并打开 Claude 官方登录页（失败完整回滚，S03）。"""
+    get_account(cfg, name)
+    T = lbl(cfg, name)
+
+    def emit(phase_code: str, text: str):
+        if progress_cb:
+            progress_cb(phase_code, text)
+
+    with file_lock("switch", blocking=False) as got_lock:
+        if not got_lock:
+            raise RuntimeError("另一个切换、保存或恢复操作正在进行中，请稍候再试。")
+
+        ident = _resolve_live_identity(cfg)
+        cur = ident["account"] if ident["status"] == "matched" else None
+        cur_acct = next((x for x in cfg["accounts"] if x["name"] == cur), None) if cur else None
+        was = bool(desktop_pids())
+
+        guard_bk = None
+        cleared = False
+        try:
+            emit("closing", "正在关闭 Claude 桌面版…")
+            quit_desktop()
+
+            emit("backing_up", "正在备份当前桌面登录…")
+            guard_bk = backup_desktop(f"login-{name}", prune=False)
+
+            if cur and cur_acct:
+                emit("saving", f"正在保存当前账号【{lbl(cfg, cur)}】快照…")
+                try:
+                    save_profile(cur, account_uuid_expected=cur_acct.get("account_uuid"), strict_cookies=False)
+                except Exception as se:
+                    log(f"prepare_desktop_login auto-save warning for {cur}: {se}")
+
+            emit("clearing", "正在清空桌面登录态…")
+            cleared = True
+            clear_desktop_login()
+            update_state(lambda s: s.pop("desktop_current", None))
+        except Exception as e:
+            rolled = False
+            roll_err = ""
+            if cleared and guard_bk:
+                try:
+                    restore_desktop_backup(guard_bk)
+                    rolled = True
+                except Exception as e2:
+                    roll_err = str(e2)
+                    log(f"prepare_desktop_login rollback failed: {e2}")
+            if was and not desktop_pids():
+                with contextlib.suppress(Exception):
+                    launch_desktop()
+            _prune_backups(keep_paths={guard_bk} if guard_bk else None)
+            suffix = "（已恢复原登录）" if rolled else (f"（自动回滚失败：{roll_err}，备份：{guard_bk.name}）" if cleared and guard_bk else "")
+            raise RuntimeError(f"准备登录页失败：{e}{suffix}")
+
+        _prune_backups(keep_paths={guard_bk} if guard_bk else None)
+        emit("launching", "正在以未登录状态打开 Claude 桌面版…")
+        try:
+            launch_desktop()
+        except Exception as e:
+            return {"status": "pending", "message": f"登录态已清空，但自动启动 Claude 失败：{e}。请手动打开并登录【{T}】。"}
+        if not FAKE_DESKTOP and not _win_wait_desktop_started(timeout=15.0):
+            return {"status": "pending", "message": f"登录态已清空，但未检测到 Claude 自动启动，请手动打开并登录【{T}】。"}
+        return {"status": "ready", "message": f"Claude 已以未登录状态打开，请登录【{T}】并进入主界面后点击保存快照。"}
+
+
+def restore_desktop_from_backup(cfg: dict, bk_name: str, progress_cb=None) -> dict:
+    """在统一互斥锁下恢复备份：延迟清理保护源备份(S02)，中途失败完整回滚(S03)。"""
+    def emit(phase_code: str, text: str):
+        if progress_cb:
+            progress_cb(phase_code, text)
+
+    with file_lock("switch", blocking=False) as got_lock:
+        if not got_lock:
+            raise RuntimeError("另一个切换、保存或恢复操作正在进行中，请稍候再试。")
+
+        bks = list_desktop_backups()
+        if bk_name == "latest":
+            cands = [p for p in bks if not p.name[16:].startswith("before-restore")]
+            src = cands[-1] if cands else None
+        elif re.match(r"^\d{8}-\d{6}-[\w.-]+$", bk_name or ""):
+            src = BACKUP / bk_name
+        else:
+            src = None
+        if not src or not (src / "config.json").exists():
+            raise RuntimeError(f"找不到备份：{bk_name}")
+        # G1: 关闭 Claude 或改动任何实时文件前，先校验备份 config.json 可完整解析并记录目标账号
+        try:
+            src_conf = read_json(src / "config.json", None)
+        except RuntimeError as e:
+            raise RuntimeError(f"备份配置文件已损坏，无法恢复：{e}")
+        if not isinstance(src_conf, dict):
+            raise RuntimeError(f"备份配置文件格式异常，无法恢复：{bk_name}")
+        target_uid = src_conf.get("lastKnownAccountUuid")
+        uid_matches = [a["name"] for a in cfg["accounts"] if target_uid and a.get("account_uuid") == target_uid]
+        target_name = uid_matches[0] if len(uid_matches) == 1 else None
+
+        was = bool(desktop_pids())
+        cur = None
+        guard_bk = None
+        try:
+            emit("closing", "正在关闭 Claude 桌面版…")
+            quit_desktop()
+
+            emit("backing_up", "正在备份当前状态（恢复前保护）…")
+            # S02/G1: 先禁止自动清理，保护用户刚刚选中的源备份不会被挤掉
+            guard_bk = backup_desktop("before-restore", prune=False)
+
+            cur_ident = _resolve_live_identity(cfg)
+            cur = cur_ident["account"] if cur_ident["status"] == "matched" else None
+            cur_acct = next((x for x in cfg["accounts"] if x["name"] == cur), None) if cur else None
+            if cur and cur_acct:
+                try:
+                    save_profile(cur, account_uuid_expected=cur_acct.get("account_uuid"), strict_cookies=False)
+                except Exception as e:
+                    log(f"restore: could not save current profile {cur}: {e}")
+        except Exception as e:
+            # G2: 退出或保护备份创建失败时，恢复原应用运行并保护源备份
+            if was and not desktop_pids():
+                with contextlib.suppress(Exception):
+                    launch_desktop()
+            _prune_backups(keep_paths={p for p in (src, guard_bk) if p})
+            raise RuntimeError(f"恢复前准备失败（未改动原登录）：{e}")
+
+        emit("switching", f"正在恢复备份 {src.name}…")
+        try:
+            restore_desktop_backup(src)
+            expected_uid = desktop_account_uuid()
+        except Exception as e:
+            rolled = False
+            roll_err = ""
+            try:
+                restore_desktop_backup(guard_bk)
+                rolled = True
+            except Exception as e2:
+                roll_err = str(e2)
+                log(f"manual restore rollback from {guard_bk.name} failed: {e2}")
+            if was and not desktop_pids():
+                with contextlib.suppress(Exception):
+                    launch_desktop()
+            _prune_backups(keep_paths={src, guard_bk})
+            suffix = "（已自动回滚到恢复前状态）" if rolled else f"（自动回滚失败：{roll_err}，保护备份：{guard_bk.name}）"
+            raise RuntimeError(f"恢复备份失败：{e}{suffix}")
+
+        if expected_uid != target_uid and target_uid:
+            expected_uid = target_uid
+
+        relaunch_warn = ""
+        started = True
+        if was or not FAKE_DESKTOP:
+            emit("launching", "正在启动 Claude 桌面版…")
+            try:
+                launch_desktop()
+                started = _win_wait_desktop_started(timeout=15.0)
+                if not started:
+                    relaunch_warn = "未检测到 Claude 自动启动，请手动打开并点击「重新检测」确认。"
+            except Exception as e:
+                started = False
+                relaunch_warn = f"自动重启 Claude 失败：{e}"
+
+        # S1: 启动后必须复用 _verify_active_identity 并二次核对 UUID 未发生漂移；待确认保留原始 target_name
+        v_detail = ""
+        dc = None
+        recorded_to = target_name
+        if not started:
+            final_sw_status = "launch_timeout"
+        elif not expected_uid:
+            final_sw_status = "needs_login"
+            v_detail = "恢复的备份中未检测到有效账号 UUID，请在 Claude 窗口重新登录。"
+            recorded_to = None
+        else:
+            emit("verifying", "正在确认恢复后的桌面登录状态…")
+            v_status, v_detail = _verify_active_identity(expected_uid, timeout=5.0)
+            if v_status == "confirmed":
+                post_ident = _resolve_live_identity(cfg)
+                if post_ident.get("uuid") != expected_uid:
+                    final_sw_status = "mismatch"
+                    v_detail = (
+                        f"恢复后检测到当前账号 UUID（{(post_ident.get('uuid') or '未知')[:8]}）"
+                        f"与备份目标（{expected_uid[:8]}）不一致。"
+                    )
+                    recorded_to = None
+                elif post_ident["status"] == "matched":
+                    dc = post_ident["account"]
+                    recorded_to = dc
+                    final_sw_status = "confirmed"
+                elif post_ident["status"] == "unmanaged":
+                    final_sw_status = "confirmed_unmanaged"
+                    recorded_to = None
+                else:
+                    final_sw_status = "needs_login"
+                    v_detail = post_ident.get("error") or "启动后登录状态异常。"
+                    recorded_to = None
+            elif v_status == "pending_confirm":
+                final_sw_status = "pending_confirm"
+                recorded_to = target_name
+            else:
+                final_sw_status = v_status
+                recorded_to = None
+
+        sw_id = _new_switch_id()
+        update_state(lambda s: (
+            s.__setitem__("desktop_current", dc) if (final_sw_status == "confirmed" and dc) else s.pop("desktop_current", None),
+            s.__setitem__("switching", None),
+            s.__setitem__("last_switch", {"id": sw_id, "at": now(), "from": cur, "to": recorded_to, "status": final_sw_status}),
+        ))
+        # G1: 仅在启动确认全部结束后清理过期备份，同时始终保护本次源备份与保护备份
+        _prune_backups(keep_paths={src, guard_bk})
+
+        log(f"restored desktop backup {src.name} -> {final_sw_status}")
+        return {
+            "backup": src.name,
+            "account": dc,
+            "target": target_name,
+            "status": final_sw_status,
+            "detail": v_detail,
+            "relaunch_warning": relaunch_warn,
+        }
 
 
 def do_switch(cfg: dict, target: str, after_turn: bool = False, relaunch: bool = True, force: bool = False,
-              resume: bool = True, user_idle: float = 0) -> None:
-    """user_idle>0：还要等你这么多秒没碰键盘鼠标再重启 Claude（自动换号用）。"""
+              resume: bool = False, user_idle: float = 0) -> None:
+    """CLI 切号入口：复用精简纯桌面切号状态机（force 不再绕过冷却，除非处于 FAKE_DESKTOP 测试模式）。"""
     get_account(cfg, target)
-    if not has_profile(target):
-        die(f"{target} 还没有桌面版登录快照。先在桌面版登录它，然后运行 cduo capture {target}")
-    st = load_state()
-    cur = current_desktop_profile(cfg, st)
-    if cur == target and not force:
-        print(f"桌面版已经是 {lbl(cfg, target)}")
-        return
-    T = lbl(cfg, target)
-
-    def phase(p):  # 给菜单栏看的进度
-        update_state(lambda s: s.__setitem__("switching", {"to": target, "phase": p, "since": now()} if p else None))
-
-    # 桌面版的文件不是 cduo 认识的样子（Claude 大版本更新可能改掉）：一个文件都不碰，也不用等、不用重启
-    problems = desktop_compat_problems()
-    if problems:
-        log("switch refused: " + "; ".join(problems))
-        notify("Claude 的数据结构和 Cduo 认识的不一样，为免弄坏登录没有换号。运行 cduo doctor 看详情", "切换取消")
-        die("没有换号：" + "；".join(problems))
     if after_turn and desktop_pids():
-        phase("waiting")
-        log(f"switch→{target}: waiting for idle")
+        update_state(lambda s: s.__setitem__("switching", {"to": target, "phase": "waiting", "since": now()}))
         if not wait_idle(cfg, user_idle=user_idle):
-            phase(None)
+            update_state(lambda s: s.__setitem__("switching", None))
             why = "你一直在用电脑" if getattr(wait_idle, "last_reason", "") == "user" else "Claude 一直在回复"
-            notify(f"{why}，切换已取消，稍后再试", "切换取消")
             die(f"等了 15 分钟，{why}，取消切换")
-    # 只有"被额度打断、之后没人动过"的任务才自动续上；正常换号什么都不发
-    to_resume = interrupted_now(cfg, load_state()) if resume and cfg.get("auto_resume", True) else []
-    ver = desktop_app_version()
-    seen = st.get("desktop_versions_ok") or []
-    new_ver = bool(ver and seen and ver not in seen)   # Claude 更新后第一次换号
-    with file_lock("switch"):
-        was_running = bool(desktop_pids())
-        phase("restarting")
-        notify("Claude 会自动重启，约 10 秒", f"正在切换到 {T}")
-        try:
-            quit_desktop()
-        except Exception as e:
-            phase(None)
-            die(str(e))
-        bk = backup_desktop(f"to-{target}")
-        try:
-            if cur:
-                save_profile(cur)          # 桌面版会轮换 token，必须先把最新的存回去
-            elif desktop_account_uuid() and not force:
-                raise RuntimeError("桌面版当前登录的账号不在 cduo 里，为免丢失登录已取消。先 cduo capture <名字>")
-            restore_profile(target)
-        except Exception as e:
-            # 写到一半失败：放回刚做的备份，免得桌面版卡在"一半新号、一半旧号"的状态
-            rolled = False
-            if bk:
-                try:
-                    restore_desktop_backup(bk)
-                    rolled = True
-                except Exception as e2:
-                    log(f"rollback from {bk.name} failed: {e2}")
-            phase(None)
-            if was_running:
-                launch_desktop()
-            log(f"switch to {target} failed: {e}" + ("（rolled back）" if rolled else ""))
-            die(f"{e}" + ("（已恢复到切换前的登录）" if rolled else
-                          (f"（自动恢复失败，可以运行 cduo restore {bk.name} 手动恢复）" if bk else "")))
-        pin_org_for(cfg, target)           # 固定组织失败不影响换号（里面自己兜底）
-        try:
-            s = sync_sessions()
-        except Exception as e:             # 会话列表同步失败也不影响换号，后台调度会再补
-            log(f"sync_sessions after switch failed: {e}")
-            s = {"error": str(e)[:80]}
-
-        def done(st2):
-            st2["desktop_current"] = target
-            st2["last_switch"] = {"at": now(), "from": cur, "to": target}
-            st2["last_notified"] = None
-            st2["switching"] = None
-            if ver:
-                st2["desktop_versions_ok"] = ([v for v in (st2.get("desktop_versions_ok") or []) if v != ver]
-                                              + [ver])[-10:]
-        update_state(done)
-        if relaunch and (was_running or not FAKE_DESKTOP):
-            launch_desktop()
-    msg = f"已切换到 {T}"
-    log(f"switch {cur} -> {target} {s}" + (f" (first switch on Claude {ver})" if new_ver else ""))
-    tip = (f"\nClaude 更新到了 {ver}，这是第一次在新版本上换号。如果打开后要求重新登录，运行 cduo restore latest"
-           if new_ver else "")
-    if to_resume and relaunch and was_running:
-        queue_resume(to_resume, "switch")
-        notify(f"Claude 打开后会自动续上 {len(to_resume)} 个被额度打断的任务" + tip, msg)
-    else:
-        notify("点开原来的会话就能接着聊" + tip, msg)
-    print(f"{C['g']}✓ {msg}{C['r']}")
+    res = switch_desktop_account(cfg, target, relaunch=relaunch, cooldown_sec=0.0 if FAKE_DESKTOP else None)
+    status = res.get("status")
+    msg = res.get("message") or ""
+    if status in ("confirmed", "already_active"):
+        print(f"{C['g']}✓ {msg}{C['r']}")
+        notify(msg, "Cduo")
+        return
+    if status == "pending_confirm":
+        print(f"{C['y']}! {msg}{C['r']}")
+        notify(msg, "Cduo 切换待确认")
+        return
+    notify(msg, "Cduo 切换失败")
+    die(msg)
 
 
 # ───────────────────────── 命令 ─────────────────────────
 
 def cmd_status(args, cfg):
+    if IS_WIN and not getattr(args, "json", False):
+        cmd_doctor(args, cfg)
+        return
     st = tick(cfg, allow_ping=False) if not args.cached else load_state()
     if args.json:
         sw = st.get("switching")
@@ -2029,64 +3774,55 @@ def cmd_status(args, cfg):
 
 
 def cmd_switch(args, cfg):
-    st = load_state()
     target = args.name
     if not target:
-        st = tick(cfg, allow_ping=False)
-        rec = st.get("recommend") or {}
-        if rec.get("action") == "switch":
-            target = rec["target"]
-        else:
-            cur = current_desktop_profile(cfg, st)
-            others = [a["name"] for a in cfg["accounts"] if a["name"] != cur and has_profile(a["name"])]
-            if not others:
-                die("没有可切换的另一个账号（需要先保存桌面登录快照）")
-            # 号多的时候"另一个号"不止一个：和自动换号同一个规则，挑还有余量、最早刷新的那个
-            target = pick_target(cfg, st, exclude=cur) or others[0]
+        ds = detect_desktop_status(cfg)
+        cur = ds.get("live_account")
+        others = [a["name"] for a in ds["accounts"] if a["name"] != cur and a["snapshot_status"] == "valid"]
+        if not others:
+            die("没有可切换的另一个有效账号快照（请先登录并保存桌面快照）")
+        target = others[0]
     if (in_desktop_app() or under_claude_process()) and not args.detached:
         spawn_detached(["switch", target, "--after-turn", "--detached"] + (["--force"] if args.force else []))
-        print(f"好的：等这一轮回复结束后（约十几秒），Claude 会自动重启并切到 {target}。"
-              f"重启后点开原来的会话就能接着聊。")
+        print(f"好的：等这一轮回复结束后，Claude 会自动重启并切到 {target}。")
         return
     do_switch(cfg, target, after_turn=args.after_turn, relaunch=not args.no_relaunch, force=args.force)
 
 
 def _with_app_closed(cfg, fn, tag: str):
-    was = bool(desktop_pids())
-    try:
-        quit_desktop()
-    except RuntimeError as e:
-        die(str(e))
-    backup_desktop(tag)
-    try:
-        fn()
-    finally:
-        if was or not FAKE_DESKTOP:
-            launch_desktop()
+    with file_lock("switch", blocking=False) as got_lock:
+        if not got_lock:
+            die("另一个切换、保存或恢复操作正在进行中，请稍候再试。")
+        was = bool(desktop_pids())
+        try:
+            quit_desktop()
+        except RuntimeError as e:
+            die(str(e))
+        backup_desktop(tag)
+        try:
+            fn()
+        finally:
+            if was or not FAKE_DESKTOP:
+                with contextlib.suppress(Exception):
+                    launch_desktop()
 
 
 def cmd_capture(args, cfg):
     a = get_account(cfg, args.name)
     if (in_desktop_app() or under_claude_process()) and not args.detached:
-        spawn_detached(["capture", args.name, "--detached"] + (["--force"] if args.force else []))
+        spawn_detached(["capture", args.name, "--detached"])
         print("好的：这一轮结束后 Claude 会重启一下，用来保存当前登录。")
         return
-    uid = desktop_account_uuid()
-    if a.get("account_uuid") and uid and uid != a["account_uuid"] and not args.force:
-        other = next((x["name"] for x in cfg["accounts"] if x.get("account_uuid") == uid), None)
-        die(f"桌面版现在登录的不是 {args.name}" + (f"，而是 {other}" if other else "") + "。（确定要存就加 --force）")
     if args.detached:
         wait_idle(cfg)
-
-    def run():
-        save_profile(args.name)
-        update_state(lambda st: st.__setitem__("desktop_current", args.name))
-        sync_sessions()
-
-    _with_app_closed(cfg, run, f"capture-{args.name}")
-    print(f"{C['g']}✓ 已保存 {args.name} 的桌面版登录{C['r']}")
-    log(f"captured desktop profile {args.name}")
-    notify(f"已保存 {args.name} 的桌面版登录")
+    try:
+        res = capture_desktop_account(cfg, args.name)
+    except Exception as e:
+        die(str(e))
+    print(f"{C['g']}✓ 已保存 {res['label']} 的桌面版登录快照{C['r']}")
+    if res.get("relaunch_warning"):
+        print(f"{C['y']}! {res['relaunch_warning']}{C['r']}")
+    notify(f"已保存 {res['label']} 的桌面版登录快照")
 
 
 def cmd_restore(args, cfg):
@@ -2106,63 +3842,31 @@ def cmd_restore(args, cfg):
             print(f"  {p.name}   {who or (uid[:8] + '…' if uid else '未登录')}")
         print("\n恢复：cduo restore <上面的名字>，或 cduo restore latest（最近一次换号前的登录）")
         return
-    if args.name == "latest":
-        cands = [p for p in bks if not p.name[16:].startswith("before-restore")]
-        src = cands[-1] if cands else None
-    elif re.match(r"^\d{8}-\d{6}-[\w.-]+$", args.name):
-        src = BACKUP / args.name
-    else:
-        src = None
-    if not src or not (src / "config.json").exists():
-        die(f"找不到备份 {args.name}（运行 cduo restore 看看有哪些）")
     if (in_desktop_app() or under_claude_process()) and not args.detached:
-        spawn_detached(["restore", src.name, "--detached"])
-        print(f"好的：这一轮回复结束后 Claude 会重启，恢复到 {src.name} 时的登录。")
+        spawn_detached(["restore", args.name, "--detached"])
+        print(f"好的：这一轮回复结束后 Claude 会重启，恢复到 {args.name} 时的登录。")
         return
     if args.detached:
         wait_idle(cfg)
-
-    def run():
-        cur = current_desktop_profile(cfg, load_state())
-        if cur:   # 先把当前号最新的登录存好（桌面版会轮换 token），以后还能切回来
-            try:
-                save_profile(cur)
-            except Exception as e:
-                log(f"restore: could not save current profile {cur}: {e}")
-        restore_desktop_backup(src)
-
-        def fix(st):
-            dc = current_desktop_profile(cfg, st)
-            if dc:
-                st["desktop_current"] = dc
-            else:
-                st.pop("desktop_current", None)
-            st["switching"] = None
-        update_state(fix)
-
-    _with_app_closed(cfg, run, "before-restore")
-    log(f"restored desktop backup {src.name}")
-    print(f"{C['g']}✓ 已恢复到 {src.name} 时的桌面版登录{C['r']}（备份里的登录如果已经过期，Claude 会请你重新登录）")
-    notify(f"已恢复到 {src.name} 时的登录")
+    try:
+        res = restore_desktop_from_backup(cfg, args.name)
+    except Exception as e:
+        die(str(e))
+    print(f"{C['g']}✓ 已恢复到 {res['backup']} 时的桌面版登录{C['r']}")
+    if res.get("relaunch_warning"):
+        print(f"{C['y']}! {res['relaunch_warning']}{C['r']}")
+    notify(f"已恢复到 {res['backup']} 时的登录")
 
 
 def cmd_desktop_login(args, cfg):
     """为新账号准备：存好当前登录后，让桌面版以'未登录'状态打开。"""
     get_account(cfg, args.name)
     need_real_terminal(["desktop-login", args.name], "登录新账号")
-    st = load_state()
-    cur = current_desktop_profile(cfg, st)
-    if desktop_account_uuid() and not cur:
-        die("桌面版当前登录的账号还没被 cduo 保存，先 cduo capture <它的名字>，否则会丢登录")
-
-    def run():
-        if cur:
-            save_profile(cur)
-        clear_desktop_login()
-
-    _with_app_closed(cfg, run, f"login-{args.name}")
-    print(f"Claude 已以未登录状态打开。请在里面登录【{args.name}】对应的账号"
-          f"（不要点任何'退出登录'）。登录完成后回到这里。")
+    try:
+        res = prepare_desktop_login(cfg, args.name)
+    except Exception as e:
+        die(str(e))
+    print(res.get("message") or "")
 
 
 def cmd_add(args, cfg):
@@ -2170,14 +3874,13 @@ def cmd_add(args, cfg):
         die(f"{args.name} 已存在")
     if not re.match(r"^[A-Za-z0-9_-]{1,16}$", args.name):
         die("名字只能用字母/数字/-/_，最长 16")
-    owned = not args.cli_dir
-    cli_dir = os.path.abspath(os.path.expanduser(args.cli_dir)) if args.cli_dir else str(CLIROOT / args.name)
-    pathlib.Path(cli_dir).mkdir(parents=True, exist_ok=True)
-    a = {"name": args.name, "label": args.label or args.name, "cli_dir": cli_dir, "owned": owned, "prewarm": True}
-    a.update({k: v for k, v in cli_identity(cli_dir).items() if v})
+    a = {"name": args.name, "label": (args.label or args.name).strip()[:24] or args.name}
+    if args.cli_dir:
+        a["cli_dir"] = os.path.abspath(os.path.expanduser(args.cli_dir))
+        a["owned"] = False
     cfg["accounts"].append(a)
     save_config(cfg)
-    print(f"✓ 已添加 {args.name}（CLI 目录 {cli_dir}）")
+    print(f"✓ 已添加桌面账号 {a['name']}")
 
 
 def cli_login(cfg, a) -> bool:
@@ -2216,9 +3919,53 @@ def cmd_sync(args, cfg):
 
 
 def cmd_tick(args, cfg):
-    st = tick(cfg, verbose=True)
-    if args.verbose:
-        cmd_status(argparse.Namespace(json=False, cached=True), cfg)
+    print("Cduo 精简版已停用后台额度监控，不再执行网络刷新或预热。")
+
+
+def cmd_doctor(args, cfg):
+    ok = lambda b: f"{C['g']}✓{C['r']}" if b else f"{C['red']}✗{C['r']}"
+    ds = detect_desktop_status(cfg)
+    print(f"cduo {VERSION}（纯桌面版切号模式，不联网、不改 CLI）")
+    print(f"数据目录: {CDUO}")
+    print(f" {ok(desktop_config_path().exists())} 桌面版数据: {APP_SUPPORT}")
+    cdb = cookie_db_path()
+    print(f" {ok(cdb.exists())} Cookies 路径: {cdb}")
+    print(f"   桌面版版本: {ds.get('app_version') or '未知'}"
+          + f"   状态: {'运行中' if ds.get('app_running') else '未运行'}")
+    probs = desktop_compat_problems()
+    cookies_locked = IS_WIN and cdb.exists() and bool(ds.get("app_running")) and _cookie_columns(cdb) == "LOCKED"
+    struct_desc = (
+        "可识别" + ("（桌面版运行中锁定 Cookies，退出后会自动严格校验）" if cookies_locked else "")
+        if not probs else "；".join(probs)
+    )
+    print(f" {ok(not probs)} 桌面版文件结构: {struct_desc}")
+    print(f"   登录备份: {ds.get('backup_count', 0)} 份")
+    live_desc = ds.get("live_account") or (
+        f"未纳管（{ds['live_uuid'][:8]}…）" if ds.get("live_uuid") else
+        (ds.get("live_error") or "未登录")
+    )
+    print(f"   当前桌面账号: {live_desc}")
+    print("")
+    for a in ds["accounts"]:
+        st_code = a["snapshot_status"]
+        mark = ok(st_code == "valid")
+        tag_map = {
+            "valid": "快照正常",
+            "missing": "未保存快照",
+            "missing_session_key": "缺少 sessionKey 登录 Cookie（需重登）",
+            "expired": "登录 Cookie 已过期（需重登）",
+            "corrupt": "快照损坏（需重捕）",
+            "uuid_mismatch": "快照 UUID 与配置不一致",
+            "locked": "Cookies 被占用",
+            "unknown": "快照状态未知",
+        }
+        cur_s = "  [使用中]" if a["desktop_current"] else ""
+        saved_s = f"  保存于 {hhmm(a['saved_at'])}" if a.get("saved_at") else ""
+        print(f" {mark} {a['label']} ({a['name']}){cur_s}: {tag_map.get(st_code, st_code)}{saved_s}")
+        if a.get("snapshot_reason") and st_code != "valid":
+            print(f"     说明: {a['snapshot_reason']}")
+    if IS_WIN and _win_task_exists(WIN_TASK_TICK):
+        print(f"\n {C['y']}! 检测到旧版计划任务 {WIN_TASK_TICK}（新版本 --tick 为空操作，建议运行 schtasks /Delete /F /TN {WIN_TASK_TICK} 清理）{C['r']}")
 
 
 def cmd_config(args, cfg):
@@ -2244,7 +3991,7 @@ def cmd_config(args, cfg):
         if val not in ("off", "notify", "idle"):
             die("auto_switch 只能是 off / notify / idle")
         cfg[key] = val
-    elif key in ("prewarm_enabled", "confirm_switch", "pin_org", "auto_resume"):
+    elif key in ("prewarm_enabled", "confirm_switch", "pin_org", "auto_resume", "sync_cli_active"):
         cfg[key] = onoff(val)
     elif key in ("proxy", "claude_bin"):
         cfg[key] = val
@@ -2275,6 +4022,8 @@ def cmd_pin_org(args, cfg):
     if org != a.get("org_uuid"):
         die(f"桌面版当前不在 {a.get('org_name')}。请先在 Claude 左下角切到 {a.get('org_name')} 再运行")
     if not learn_org_cookie(org):
+        if IS_WIN and desktop_pids():
+            die("Windows 下 Claude 桌面版运行时会锁定 Cookies。请先关闭 Claude 桌面版再运行 cduo pin-org（或在下次 cduo capture / switch 时自动记住）")
         die("没读到组织 cookie")
     cfg["pin_org"] = True
     save_config(cfg)
@@ -2282,35 +4031,55 @@ def cmd_pin_org(args, cfg):
 
 
 def cmd_remove(args, cfg):
-    """不再让 cduo 管理某个号。
-
-    它的桌面版登录快照挪进备份目录；CLI 登录目录原样保留，以后用 cduo add 加回来不用重新授权。
-    """
+    """安全移除桌面账号（统一互斥锁、先归档快照至 ~/.cduo/removed/ 再写配置，失败自动回退，G07）。"""
     a = get_account(cfg, args.name)
-    if current_desktop_profile(cfg, load_state()) == a["name"] and not args.force:
-        die(f"Claude 桌面版现在登录的就是 {args.name}。先切到别的号再移除（确定要移除就加 --force）")
-    cfg["accounts"] = [x for x in cfg["accounts"] if x["name"] != a["name"]]
-    save_config(cfg)
+    with file_lock("switch", blocking=False) as got_lock:
+        if not got_lock:
+            die("另一个切换、保存或恢复操作正在进行中，请稍候再试。")
+        ident = _resolve_live_identity(cfg)
+        if ident["status"] == "matched" and ident["account"] == a["name"] and not args.force:
+            die(f"Claude 桌面版当前登录的就是 {args.name}。请先切到别的号再移除（确定移除可加 --force）。")
+        d = profile_dir(a["name"])
+        moved = None
+        if d.exists():
+            REMOVED_DIR.mkdir(parents=True, exist_ok=True)
+            moved = REMOVED_DIR / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{a['name']}"
+            idx = 1
+            while moved.exists():
+                idx += 1
+                moved = REMOVED_DIR / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{a['name']}-{idx}"
+            shutil.move(str(d), str(moved))
+        new_cfg = dict(cfg)
+        new_cfg["accounts"] = [x for x in cfg["accounts"] if x["name"] != a["name"]]
+        try:
+            save_config(new_cfg)
+        except Exception as e:
+            if moved and moved.exists() and not d.exists():
+                roll_ok = False
+                roll_err = ""
+                try:
+                    shutil.move(str(moved), str(d))
+                    roll_ok = True
+                except OSError as re_err:
+                    roll_err = str(re_err)
+                if roll_ok:
+                    die(f"移除账号失败（已回退快照）：{e}")
+                die(f"移除账号失败：{e}（快照回退失败：{roll_err}，快照仍位于归档目录 {moved}）")
+            die(f"移除账号失败：{e}")
+        cfg["accounts"] = new_cfg["accounts"]
 
-    def drop(st):
-        st["accounts"].pop(a["name"], None)
-        if st.get("desktop_current") == a["name"]:
-            st.pop("desktop_current", None)
-        if (st.get("recommend") or {}).get("target") == a["name"]:
-            st.pop("recommend", None)
-    update_state(drop)
-    moved = None
-    d = profile_dir(a["name"])
-    if d.exists():
-        moved = BACKUP / f"{dt.datetime.now():%Y%m%d-%H%M%S}-removed-{a['name']}"
-        moved.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(d), str(moved))
-    log(f"removed account {a['name']}" + (f" (desktop snapshot moved to {moved.name})" if moved else ""))
-    print(f"{C['g']}✓ 已移除 {args.name}{C['r']}" + (f"（桌面版登录快照挪到了 {moved}）" if moved else ""))
-    if a.get("owned"):
-        print(f"  它的 CLI 登录还留在 {a['cli_dir']}，以后 cduo add {args.name} 加回来不用重新授权。")
-    if len(cfg["accounts"]) < 2:
-        print(f"{C['y']}! 现在只剩 {len(cfg['accounts'])} 个号了，换号、错峰都需要至少两个：cduo setup --add{C['r']}")
+        def drop(st):
+            if isinstance(st.get("accounts"), dict):
+                st["accounts"].pop(a["name"], None)
+            if st.get("desktop_current") == a["name"]:
+                st.pop("desktop_current", None)
+            if (st.get("recommend") or {}).get("target") == a["name"]:
+                st.pop("recommend", None)
+        update_state(drop)
+        log(f"removed account {a['name']}" + (f" (archived to removed/{moved.name})" if moved else ""))
+        print(f"{C['g']}✓ 已移除 {args.name}{C['r']}" + (f"（桌面快照已归档到 {moved}）" if moved else ""))
+        if len(cfg["accounts"]) < 2:
+            print(f"{C['y']}! 现在只剩 {len(cfg['accounts'])} 个号了，切换需要至少两个账号。{C['r']}")
 
 
 def cmd_rename(args, cfg):
@@ -2320,10 +4089,11 @@ def cmd_rename(args, cfg):
     print(f"✓ {args.name} 显示为「{a['label']}」")
 
 
-# ── launchd ──
+# ── 后台调度：macOS launchd / Windows 任务计划程序 ──
 
 AGENT_TICK = "com.cduo.tick"
 AGENT_MENU = "com.cduo.menubar"
+WIN_TASK_TICK = "CduoTick"
 
 
 def agent_path(label: str) -> pathlib.Path:
@@ -2338,7 +4108,43 @@ def menubar_exe() -> pathlib.Path:
     return CDUO / "app" / "cduo-menubar"
 
 
+def _win_schtasks(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["schtasks"] + list(args),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
+def _win_task_exists(name: str = WIN_TASK_TICK) -> bool:
+    if not IS_WIN:
+        return False
+    try:
+        return _win_schtasks("/Query", "/TN", name).returncode == 0
+    except Exception:
+        return False
+
+
+def _win_task_enabled(name: str = WIN_TASK_TICK) -> bool:
+    if not IS_WIN:
+        return False
+    try:
+        r = _win_schtasks("/Query", "/TN", name, "/FO", "LIST", "/V")
+        if r.returncode != 0:
+            return False
+        for line in r.stdout.splitlines():
+            low = line.lower()
+            if ("scheduled task state" in low or "计划任务状态" in line or "status:" in low or "状态:" in line):
+                if "disabled" in low or "已禁用" in line:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
 def login_item_enabled() -> bool:
+    if IS_WIN:
+        return _win_task_enabled(WIN_TASK_TICK)
     out = subprocess.run(["launchctl", "print-disabled", f"gui/{os.getuid()}"], capture_output=True, text=True).stdout
     m = re.search(r'"%s"\s*=>\s*(\w+)' % re.escape(AGENT_MENU), out)
     if m and m.group(1) in ("disabled", "true"):
@@ -2351,6 +4157,19 @@ def install_agents(menubar: bool = True) -> None:
     me = str(CDUO / "app" / "cduo")
     if not os.path.exists(me):
         me = os.path.abspath(__file__)
+    if IS_WIN:
+        if getattr(sys, "frozen", False):
+            tr = f'"{sys.executable}" --tick'
+        else:
+            pyw = pathlib.Path(sys.executable).with_name("pythonw.exe")
+            py_exe = str(pyw) if pyw.exists() else sys.executable
+            tr = f'"{py_exe}" "{me}" tick'
+        r = _win_schtasks("/Create", "/F", "/SC", "MINUTE", "/MO", "5", "/TN", WIN_TASK_TICK, "/TR", tr)
+        if r.returncode == 0:
+            print(f"✓ 已启用 Windows 计划任务 {WIN_TASK_TICK}（每 5 分钟后台检查额度并同步会话）")
+        else:
+            print(f"✗ 启用失败 {WIN_TASK_TICK} {(r.stderr or r.stdout).strip()}")
+        return
     uid = os.getuid()
     plists = {AGENT_TICK: {
         "Label": AGENT_TICK, "ProgramArguments": ["/usr/bin/python3", me, "tick"],
@@ -2376,6 +4195,13 @@ def install_agents(menubar: bool = True) -> None:
 
 
 def uninstall_agents() -> None:
+    if IS_WIN:
+        if _win_task_exists(WIN_TASK_TICK):
+            r = _win_schtasks("/Delete", "/F", "/TN", WIN_TASK_TICK)
+            print(("✓ 已移除 " if r.returncode == 0 else "✗ 移除失败 ") + WIN_TASK_TICK)
+        else:
+            print(f"✓ {WIN_TASK_TICK} 未安装")
+        return
     uid = os.getuid()
     for label in (AGENT_TICK, AGENT_MENU):
         subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
@@ -2385,6 +4211,34 @@ def uninstall_agents() -> None:
 
 
 def cmd_agents(args, cfg):
+    if IS_WIN:
+        if args.action in ("login-on", "login-off"):
+            on = args.action == "login-on"
+            if not _win_task_exists(WIN_TASK_TICK):
+                if on:
+                    install_agents(menubar=False)
+                else:
+                    print(f"{WIN_TASK_TICK} 未安装")
+                return
+            r = _win_schtasks("/Change", "/TN", WIN_TASK_TICK, "/ENABLE" if on else "/DISABLE")
+            if r.returncode == 0:
+                print("✓ 后台计划任务：" + ("已启用" if on else "已禁用"))
+            else:
+                print("✗ 修改失败：" + (r.stderr or r.stdout).strip())
+            return
+        if args.action == "install":
+            install_agents(menubar=False)
+        elif args.action == "uninstall":
+            uninstall_agents()
+        else:
+            if not _win_task_exists(WIN_TASK_TICK):
+                desc = "未安装（运行 cduo agents install 启用每 5 分钟自动检查与同步）"
+            elif _win_task_enabled(WIN_TASK_TICK):
+                desc = "已安装并启用（每 5 分钟跑一次）"
+            else:
+                desc = "已安装但已禁用"
+            print(f"{WIN_TASK_TICK}: {desc}")
+        return
     if args.action in ("login-on", "login-off"):
         on = args.action == "login-on"
         subprocess.run(["launchctl", "enable" if on else "disable", f"gui/{os.getuid()}/{AGENT_MENU}"], capture_output=True)
@@ -2407,23 +4261,31 @@ def cmd_agents(args, cfg):
             print(f"{label}: {desc}")
 
 
-def cmd_doctor(args, cfg):
+def _legacy_cmd_doctor_unused(args, cfg):
     ok = lambda b: f"{C['g']}✓{C['r']}" if b else f"{C['red']}✗{C['r']}"
     print(f"cduo {VERSION}  数据目录 {CDUO}")
     cb = cfg.get("claude_bin")
     print(f" {ok(cb and os.path.exists(cb))} claude 命令: {cb}")
     print(f" {ok(True)} 代理: {proxy_url(cfg) or '不使用'}")
     print(f" {ok(desktop_config_path().exists())} 桌面版数据: {APP_SUPPORT}")
+    cdb = cookie_db_path()
+    print(f" {ok(cdb.exists())} Cookies 路径: {cdb}")
     ver = desktop_app_version()
     seen = load_state().get("desktop_versions_ok") or []
     print(f"   桌面版版本: {ver or '未知'}"
           + ("（已在这个版本上换号成功过）" if ver and ver in seen else
              "（还没在这个版本上换过号）" if ver and seen else ""))
     probs = desktop_compat_problems()
-    print(f" {ok(not probs)} 桌面版文件结构: " + ("cduo 认识" if not probs else "；".join(probs)))
+    cookies_locked = IS_WIN and cdb.exists() and bool(desktop_pids()) and _cookie_columns(cdb) == "LOCKED"
+    struct_desc = ("cduo 认识" + ("（桌面版运行中锁定了 Cookies，换号关闭后会自动校验）" if cookies_locked else "")
+                   if not probs else "；".join(probs))
+    print(f" {ok(not probs)} 桌面版文件结构: {struct_desc}")
     print(f"   登录备份: {len(list_desktop_backups())} 份（cduo restore 查看 / 恢复）")
     print(f"   桌面版当前账号: {current_desktop_profile(cfg, load_state()) or desktop_account_uuid() or '未登录'}"
           f"   （App {'运行中' if desktop_pids() else '未运行'}）")
+    if SESSIONS_ROOT.is_dir():
+        sfolders = [p for p in SESSIONS_ROOT.glob("*/*") if p.is_dir() and not p.is_symlink()]
+        print(f"   会话目录: {len(sfolders)} 个账号/组织文件夹（{SESSIONS_ROOT}）")
     for a in cfg["accounts"]:
         full, where = read_creds(a["cli_dir"])
         c = (full or {}).get("claudeAiOauth") or {}
@@ -2435,7 +4297,16 @@ def cmd_doctor(args, cfg):
                   + (f"还剩 {dur(rexp - now())}" if rexp else "未知") + ("（cduo 会自动续期）" if a.get("owned") else "（共用目录不主动续期，预热时由 claude 自己续）"))
         u = fetch_account_usage(cfg, a)
         print(f"     额度接口: " + (f"OK，5h 已用 {effective_util(u):.0f}%" if u.get("ok") and not u.get("no5h") else (u.get("error") or "无 5h 窗口")))
-        print(f"     桌面登录快照: " + ("已保存 " + hhmm((read_json(profile_dir(a['name']) / 'meta.json', {}) or {}).get('saved_at')) if has_profile(a["name"]) else "未保存"))
+        ph = profile_health(a["name"])
+        ph_tag = ""
+        if has_profile(a["name"]):
+            if ph["status"] == "valid":
+                ph_tag = "（sessionKey Cookie 有效）"
+            elif ph["status"] == "missing_session_key":
+                ph_tag = f" {C['red']}! 缺少 sessionKey Cookie，切号会跳回登录页，需重新捕获{C['r']}"
+            elif ph["status"] == "expired":
+                ph_tag = f" {C['y']}! sessionKey Cookie 已过期，需重新登录捕获{C['r']}"
+        print(f"     桌面登录快照: " + ("已保存 " + hhmm((read_json(profile_dir(a['name']) / 'meta.json', {}) or {}).get('saved_at')) + ph_tag if has_profile(a["name"]) else "未保存"))
     cmd_agents(argparse.Namespace(action="status"), cfg)
 
 
@@ -2459,7 +4330,7 @@ def _setup_add_account(cfg: dict) -> dict:
     reuse = ask("要复用已有的 Claude Code 配置目录吗？直接回车=新建专用目录（推荐）", "")
     cmd_add(argparse.Namespace(name=name, label=label, cli_dir=reuse or None), cfg)
     a = get_account(cfg, name)
-    if not read_creds(a["cli_dir"])[0]:
+    if not a.get("cli_dir") or not read_creds(a["cli_dir"])[0]:
         while not cli_login(cfg, a):
             if ask("重试登录？(y/n)", "y") != "y":
                 break
@@ -2518,11 +4389,13 @@ def cmd_setup(args, cfg):
 
     print()
     gap = dur(WINDOW / max(1, len(prewarm_accounts(cfg))))
-    if adding and agent_path(AGENT_TICK).exists():
+    has_bg = agent_path(AGENT_TICK).exists() or (IS_WIN and _win_task_exists())
+    if adding and has_bg:
         print(f"后台调度已经在跑，新加的号 5 分钟内就会算进去（{accounts_text(len(cfg['accounts']))}按 {gap} 错峰）。")
-    elif ask(f"安装后台调度（每 5 分钟查额度、{accounts_text(len(cfg['accounts']))}按 {gap} 错峰自动预热）和菜单栏？(y/n)",
+    elif ask(f"安装后台调度（每 5 分钟查额度、{accounts_text(len(cfg['accounts']))}按 {gap} 错峰自动预热"
+             + ("）？(y/n)" if IS_WIN else "）和菜单栏？(y/n)"),
              "y") == "y":
-        install_agents()
+        install_agents(menubar=not IS_WIN)
     print(f"\n{C['g']}全部完成！{C['r']} 常用命令：cduo（看状态） · cduo switch（切号） · cduo doctor（自检）")
     cmd_status(argparse.Namespace(json=False, cached=False), cfg)
 
@@ -2570,76 +4443,789 @@ def _foreign_login_reset(cfg):
     _with_app_closed(cfg, run, "foreign-reset")
 
 
+def _iso_local(ts) -> str | None:
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
+    except Exception:
+        return None
+
+
+def build_export_data(cfg: dict, st: dict | None = None, refresh: bool = False) -> dict:
+    """导出脱敏后的账号状态、5h/7d 用量监控数据、配置与本地会话统计（不含任何 token/Cookie 凭据）。"""
+    if st is None:
+        st = tick(cfg, allow_ping=False) if refresh else load_state()
+    cur = current_desktop_profile(cfg, st) or st.get("desktop_current")
+    ts_now = now()
+
+    accounts_out = []
+    for a in cfg["accounts"]:
+        u = (st.get("accounts") or {}).get(a["name"], {})
+        running = window_running(u)
+        eu = effective_util(u)
+        meta = read_json(profile_dir(a["name"]) / "meta.json", {}) or {}
+        full_creds, creds_where = read_creds(a["cli_dir"])
+        c_oauth = (full_creds or {}).get("claudeAiOauth") or {}
+        exp_ts = (c_oauth.get("expiresAt") or 0) / 1000 if c_oauth else None
+        rexp_ts = (c_oauth.get("refreshTokenExpiresAt") or 0) / 1000 if c_oauth else None
+        accounts_out.append({
+            "name": a["name"],
+            "label": a.get("label") or a["name"],
+            "email": a.get("email"),
+            "org_name": a.get("org_name"),
+            "account_uuid": a.get("account_uuid"),
+            "org_uuid": a.get("org_uuid"),
+            "desktop_current": cur == a["name"],
+            "has_desktop_snapshot": has_profile(a["name"]),
+            "snapshot_cookie_status": profile_health(a["name"]).get("status") if has_profile(a["name"]) else "missing",
+            "snapshot_saved_at": meta.get("saved_at"),
+            "snapshot_saved_at_iso": _iso_local(meta.get("saved_at")),
+            "cli_authorized": bool(c_oauth),
+            "cli_creds_store": creds_where,
+            "cli_dir": a.get("cli_dir"),
+            "cli_owned": bool(a.get("owned", True)),
+            "cli_token_valid": bool(exp_ts and exp_ts > ts_now),
+            "cli_refresh_expires_at_iso": _iso_local(rexp_ts),
+            "usage": {
+                "ok": bool(u.get("ok")),
+                "no5h": bool(u.get("no5h")),
+                "five_hour_util": eu,
+                "five_hour_window_running": running,
+                "five_hour_resets_at": u.get("resets_at") if running else None,
+                "five_hour_resets_at_iso": _iso_local(u.get("resets_at")) if running else None,
+                "seven_day_util": u.get("weekly_util"),
+                "seven_day_resets_at": u.get("weekly_resets_at"),
+                "seven_day_resets_at_iso": _iso_local(u.get("weekly_resets_at")),
+                "last_fetched": u.get("fetched"),
+                "last_fetched_iso": _iso_local(u.get("fetched")),
+                "last_ping_iso": _iso_local(u.get("last_ping")),
+                "error": u.get("error"),
+            },
+        })
+
+    sessions_folders = []
+    unique_sessions = set()
+    if SESSIONS_ROOT.is_dir():
+        for f in sorted(p for p in SESSIONS_ROOT.glob("*/*") if p.is_dir() and not p.is_symlink()):
+            local_files = [p for p in f.iterdir() if p.name.startswith("local_") and p.name.endswith(".json")]
+            for p in local_files:
+                unique_sessions.add(_uuid_of(p.name))
+            idx = read_json(f / "archived-sessions.idx", {}) or {}
+            sessions_folders.append({
+                "account_uuid": f.parent.name,
+                "org_uuid": f.name,
+                "session_count": len(local_files),
+                "archived_count": len(idx.get("archived") or []),
+            })
+
+    np_ = st.get("next_ping") or {}
+    return {
+        "exported_at": ts_now,
+        "exported_at_iso": _iso_local(ts_now),
+        "cduo_version": VERSION,
+        "platform": sys.platform,
+        "desktop": {
+            "app_support": str(APP_SUPPORT),
+            "cookies_path": str(cookie_db_path()),
+            "version": desktop_app_version(),
+            "app_running": bool(desktop_pids()),
+            "current_account": cur,
+            "current_account_uuid": desktop_account_uuid(),
+            "backup_count": len(list_desktop_backups()),
+        },
+        "settings": {
+            "auto_switch": cfg.get("auto_switch", "notify"),
+            "switch_threshold": cfg.get("switch_threshold", 95),
+            "prewarm_enabled": cfg.get("prewarm_enabled", True),
+            "confirm_switch": cfg.get("confirm_switch", True),
+            "pin_org": cfg.get("pin_org", True),
+            "work_hours": cfg.get("work_hours"),
+            "active_hours": cfg.get("active_hours"),
+            "background_task_enabled": login_item_enabled(),
+        },
+        "recommendation": st.get("recommend") or (recommend(cfg, st) if cfg["accounts"] else None),
+        "next_ping": {
+            "at": np_.get("at"),
+            "at_iso": _iso_local(np_.get("at")),
+            "name": np_.get("name"),
+            "why": np_.get("why"),
+        } if np_ else None,
+        "accounts": accounts_out,
+        "sessions": {
+            "sessions_root": str(SESSIONS_ROOT),
+            "folder_count": len(sessions_folders),
+            "unique_session_count": len(unique_sessions),
+            "folders": sessions_folders,
+        },
+    }
+
+
+def cmd_export(args, cfg):
+    data = build_export_data(cfg, refresh=not args.cached)
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    if args.output:
+        out_p = pathlib.Path(os.path.expanduser(args.output))
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(text + "\n", encoding="utf-8")
+        print(f"{C['g']}✓ 已导出 JSON 到 {out_p}{C['r']}")
+    else:
+        print(text)
+
+
+# ───────────────────────── 跨机可迁移账号包：DPAPI / AES-GCM 导出与导入 ─────────────────────────
+
+PORTABLE_FORMAT = "cduo-account-bundle-v1"
+
+
+if IS_WIN:
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _win_dpapi_unprotect(data: bytes) -> bytes:
+    if not IS_WIN:
+        raise RuntimeError("DPAPI 仅在 Windows 上可用")
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    buf = ctypes.create_string_buffer(data, len(data))
+    in_b = _DATA_BLOB(len(data), buf)
+    out_b = _DATA_BLOB()
+    if not crypt32.CryptUnprotectData(ctypes.byref(in_b), None, None, None, None, 0, ctypes.byref(out_b)):
+        raise RuntimeError(f"Windows DPAPI 解密失败（错误码 {ctypes.get_last_error()}）")
+    try:
+        return ctypes.string_at(out_b.pbData, out_b.cbData)
+    finally:
+        kernel32.LocalFree(out_b.pbData)
+
+
+def _win_dpapi_protect(data: bytes) -> bytes:
+    if not IS_WIN:
+        raise RuntimeError("DPAPI 仅在 Windows 上可用")
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    buf = ctypes.create_string_buffer(data, len(data))
+    in_b = _DATA_BLOB(len(data), buf)
+    out_b = _DATA_BLOB()
+    if not crypt32.CryptProtectData(ctypes.byref(in_b), None, None, None, None, 0, ctypes.byref(out_b)):
+        raise RuntimeError(f"Windows DPAPI 加密失败（错误码 {ctypes.get_last_error()}）")
+    try:
+        return ctypes.string_at(out_b.pbData, out_b.cbData)
+    finally:
+        kernel32.LocalFree(out_b.pbData)
+
+
+def _win_local_state_aes_key() -> bytes:
+    """读取本机 Claude 桌面版 Local State 中的 os_crypt.encrypted_key 并通过 DPAPI 解密出 32 字节 AES-256 密钥。"""
+    import base64
+    ls_path = APP_SUPPORT / "Local State"
+    if not ls_path.exists():
+        raise RuntimeError(
+            f"未找到 Claude 桌面版的 Local State（{ls_path}）。\n"
+            "请先在本机至少启动一次 Claude 桌面版以初始化加密密钥，然后再导入账号。"
+        )
+    ls = read_json(ls_path, {}) or {}
+    enc_b64 = (ls.get("os_crypt") or {}).get("encrypted_key")
+    if not enc_b64:
+        raise RuntimeError("Local State 中缺少 os_crypt.encrypted_key，无法加解密桌面版凭据。")
+    raw = base64.b64decode(enc_b64)
+    if not raw.startswith(b"DPAPI"):
+        raise RuntimeError("Local State 密钥格式不是预期的 DPAPI 前缀。")
+    return _win_dpapi_unprotect(raw[5:])
+
+
+def _aesgcm_decrypt_v10(blob: bytes, aes_key: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    if len(blob) < 3 + 12 + 16:
+        raise RuntimeError("密文长度异常")
+    return AESGCM(aes_key).decrypt(blob[3:15], blob[15:], None)
+
+
+def _aesgcm_encrypt_v10(plain: bytes, aes_key: bytes, prefix: bytes = b"v10") -> bytes:
+    import secrets
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    nonce = secrets.token_bytes(12)
+    return prefix + nonce + AESGCM(aes_key).encrypt(nonce, plain, None)
+
+
+def _decrypt_desktop_blob(raw: bytes, aes_key: bytes) -> tuple[bytes, str]:
+    if raw.startswith(b"v20"):
+        raise RuntimeError(
+            "检测到 Chromium App-Bound Encryption (v20) 密文，暂不支持跨机解密导出；"
+            "请在目标电脑使用「桌面登录向导」手动登录。"
+        )
+    if raw.startswith((b"v10", b"v11")):
+        return _aesgcm_decrypt_v10(raw, aes_key), raw[:3].decode("ascii")
+    return _win_dpapi_unprotect(raw), "dpapi"
+
+
+def _encrypt_desktop_blob(plain: bytes, mode: str, aes_key: bytes) -> bytes:
+    if mode in ("v10", "v11"):
+        return _aesgcm_encrypt_v10(plain, aes_key, prefix=mode.encode("ascii"))
+    return _win_dpapi_protect(plain)
+
+
+def _export_cookies_portable(db: pathlib.Path, aes_key: bytes) -> dict | None:
+    """从快照 Cookies SQLite 中解密导出 .claude.ai / claude.ai Cookie 行与表结构。"""
+    import base64
+    import sqlite3
+    if not db.exists():
+        return None
+    CDUO.mkdir(parents=True, exist_ok=True)
+    tmp = CDUO / f".cookies-exp.{os.getpid()}.{time.time_ns()}"
+    try:
+        shutil.copy2(db, tmp)
+        con = sqlite3.connect(str(tmp))
+        con.row_factory = sqlite3.Row
+        ddl_row = con.execute("select sql from sqlite_master where type='table' and name='cookies'").fetchone()
+        ddl_cookies = ddl_row[0] if ddl_row else None
+        meta_rows = []
+        with contextlib.suppress(Exception):
+            meta_rows = [[r[0], r[1]] for r in con.execute("select key, value from meta").fetchall()]
+        cols = [r[1] for r in con.execute("pragma table_info(cookies)")]
+        rows = con.execute(
+            "select * from cookies where host_key like '%claude.ai' or host_key like '%anthropic.com'"
+        ).fetchall()
+        con.close()
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    exported_rows = []
+    for r in rows:
+        d = {}
+        enc_mode = None
+        for c in cols:
+            val = r[c]
+            if c == "encrypted_value":
+                bval = bytes(val or b"")
+                if bval:
+                    pt, enc_mode = _decrypt_desktop_blob(bval, aes_key)
+                    d["decrypted_value_b64"] = base64.b64encode(pt).decode("ascii")
+                    d["enc_mode"] = enc_mode
+                else:
+                    d["decrypted_value_b64"] = ""
+                    d["enc_mode"] = "plain"
+            elif isinstance(val, (bytes, bytearray)):
+                d[c] = {"__b64__": base64.b64encode(bytes(val)).decode("ascii")}
+            else:
+                d[c] = val
+        exported_rows.append(d)
+    return {"ddl_cookies": ddl_cookies, "meta": meta_rows, "columns": cols, "rows": exported_rows}
+
+
+def _import_cookies_portable(dst_db: pathlib.Path, ck_data: dict, aes_key: bytes) -> None:
+    """用本机 AES-256 密钥重新加密 Cookie 行并构建标准 Chromium Cookies SQLite 数据库。"""
+    import base64
+    import sqlite3
+    dst_db.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_db.with_name(f".{dst_db.name}.imp.{os.getpid()}.{time.time_ns()}")
+    with contextlib.suppress(FileNotFoundError):
+        tmp.unlink()
+    con = sqlite3.connect(str(tmp))
+    try:
+        ddl = ck_data.get("ddl_cookies")
+        if ddl:
+            con.execute(ddl)
+        else:
+            cols_def = ", ".join(
+                "encrypted_value BLOB" if c == "encrypted_value" else f'"{c}" TEXT'
+                for c in (ck_data.get("columns") or ["host_key", "name", "value", "encrypted_value", "path"])
+            )
+            con.execute(f"CREATE TABLE cookies ({cols_def})")
+        meta_rows = ck_data.get("meta") or []
+        if meta_rows:
+            con.execute("CREATE TABLE IF NOT EXISTS meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)")
+            con.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta_rows)
+
+        cols = [r[1] for r in con.execute("pragma table_info(cookies)")]
+        for row in ck_data.get("rows") or []:
+            vals = []
+            for c in cols:
+                if c == "encrypted_value":
+                    pt_b64 = row.get("decrypted_value_b64") or ""
+                    mode = row.get("enc_mode") or "v10"
+                    if pt_b64 and mode != "plain":
+                        pt = base64.b64decode(pt_b64)
+                        vals.append(_encrypt_desktop_blob(pt, mode, aes_key))
+                    else:
+                        vals.append(b"")
+                else:
+                    v = row.get(c)
+                    if isinstance(v, dict) and "__b64__" in v:
+                        vals.append(base64.b64decode(v["__b64__"]))
+                    else:
+                        vals.append(v)
+            placeholders = ",".join("?" * len(cols))
+            col_sql = ",".join(f'"{c}"' for c in cols)
+            con.execute(f"INSERT INTO cookies ({col_sql}) VALUES ({placeholders})", vals)
+        con.commit()
+    finally:
+        con.close()
+    _atomic_replace(tmp, dst_db)
+
+
+def export_portable_accounts(
+    cfg: dict,
+    names: list[str],
+    passphrase: str = "",
+    include_desktop: bool = True,
+    include_cli: bool = False,
+    require_valid_desktop: bool = True,
+) -> dict:
+    """导出可在另一台 Windows 电脑直接导入使用的桌面账号包（AES-256-GCM 口令加密可选，默认不含 CLI 凭据）。"""
+    import base64
+    import secrets
+    if not passphrase or len(passphrase) < 6:
+        raise RuntimeError("为防止桌面登录凭据明文泄露，导出时必须设置至少 6 位传输加密口令。")
+    if not names:
+        raise RuntimeError("请至少选择一个要导出的账号。")
+    with file_lock("switch", blocking=False) as got_lock:
+        if not got_lock:
+            raise RuntimeError("另一个切换、保存或导入导出操作正在进行中，请稍候再试。")
+        aes_key = _win_local_state_aes_key() if (include_desktop and IS_WIN) else None
+
+        items = []
+        for name in names:
+            a = get_account(cfg, name)
+            entry: dict = {
+                "name": a["name"],
+                "label": a.get("label") or a["name"],
+                "email": a.get("email"),
+                "org_name": a.get("org_name"),
+                "account_uuid": a.get("account_uuid"),
+                "org_uuid": a.get("org_uuid"),
+            }
+            if include_desktop:
+                if not has_profile(name):
+                    if require_valid_desktop:
+                        raise RuntimeError(f"账号【{lbl(cfg, name)}】尚无桌面版登录快照，无法导出。")
+                else:
+                    ph = profile_health(name, expected_uuid=a.get("account_uuid"))
+                    if require_valid_desktop and ph.get("status") != "valid":
+                        raise RuntimeError(
+                            f"账号【{lbl(cfg, name)}】的桌面快照不可用（{ph.get('reason') or ph.get('status')}），已中止导出。"
+                        )
+                    d = profile_dir(name)
+                    snap = read_json(d / "oauth.json", {}) or {}
+                    oauth_portable = {}
+                    for k in TOKEN_KEYS:
+                        if snap.get(k):
+                            raw = base64.b64decode(snap[k])
+                            if aes_key is not None:
+                                pt, mode = _decrypt_desktop_blob(raw, aes_key)
+                                oauth_portable[k] = {"b64": base64.b64encode(pt).decode("ascii"), "mode": mode}
+                            else:
+                                oauth_portable[k] = {"raw_str": snap[k], "mode": "raw"}
+                    if require_valid_desktop and not oauth_portable:
+                        raise RuntimeError(f"账号【{lbl(cfg, name)}】的桌面快照缺少 OAuth 登录信息，无法导出。")
+                    cookies_portable = None
+                    if (d / "Cookies").exists() and aes_key is not None:
+                        cookies_portable = _export_cookies_portable(d / "Cookies", aes_key)
+                    elif require_valid_desktop and IS_WIN:
+                        raise RuntimeError(f"账号【{lbl(cfg, name)}】缺少 Cookies 数据库，无法导出。")
+                    entry["desktop"] = {
+                        "lastKnownAccountUuid": snap.get("lastKnownAccountUuid") or a.get("account_uuid"),
+                        "oauth_tokens": oauth_portable,
+                        "cookies": cookies_portable,
+                        "cookie_status": ph.get("status"),
+                    }
+            if include_cli and a.get("cli_dir"):
+                full, _where = read_creds(a["cli_dir"])
+                if full and "claudeAiOauth" in full:
+                    p_cj = pathlib.Path(a["cli_dir"]) / ".claude.json"
+                    oa = (read_json(p_cj, {}) or {}).get("oauthAccount")
+                    entry["cli"] = {"credentials": full, "oauthAccount": oa}
+            items.append(entry)
+
+    inner = {
+        "exported_at": now(),
+        "exported_at_iso": _iso_local(now()),
+        "cduo_version": VERSION,
+        "desktop_only": not include_cli,
+        "accounts": items,
+    }
+    if passphrase:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        salt = secrets.token_bytes(16)
+        nonce = secrets.token_bytes(12)
+        key = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, 200_000, dklen=32)
+        ct = AESGCM(key).encrypt(nonce, json.dumps(inner, ensure_ascii=False).encode("utf-8"), PORTABLE_FORMAT.encode("ascii"))
+        return {
+            "format": PORTABLE_FORMAT,
+            "encrypted": True,
+            "kdf": "pbkdf2-sha256",
+            "iterations": 200_000,
+            "salt_b64": base64.b64encode(salt).decode("ascii"),
+            "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext_b64": base64.b64encode(ct).decode("ascii"),
+            "account_count": len(items),
+            "exported_at_iso": inner["exported_at_iso"],
+        }
+    return {
+        "format": PORTABLE_FORMAT,
+        "encrypted": False,
+        "account_count": len(items),
+        "exported_at_iso": inner["exported_at_iso"],
+        "payload": inner,
+    }
+
+
+def inspect_portable_bundle(bundle: dict | None) -> dict:
+    """只读校验导入文件头信息，不解密、不改动本地数据。"""
+    if not isinstance(bundle, dict) or bundle.get("format") != PORTABLE_FORMAT:
+        raise RuntimeError("这不是有效的 Cduo 账号导入文件（缺少 cduo-account-bundle-v1 标识）。")
+    encrypted = bool(bundle.get("encrypted"))
+    cnt = int(bundle.get("account_count") or 0)
+    if not encrypted:
+        payload = bundle.get("payload")
+        if not isinstance(payload, dict) or not isinstance(payload.get("accounts"), list):
+            raise RuntimeError("导入文件结构损坏（缺少 payload.accounts）。")
+        cnt = len(payload["accounts"])
+    return {
+        "format": PORTABLE_FORMAT,
+        "encrypted": encrypted,
+        "account_count": cnt,
+        "exported_at_iso": str(bundle.get("exported_at_iso") or ""),
+    }
+
+
+def import_portable_accounts(
+    cfg: dict,
+    bundle: dict,
+    passphrase: str = "",
+    overwrite: bool = False,
+    import_cli: bool = False,
+) -> list[dict]:
+    """原子导入跨机桌面账号包：持锁校验、防重复 UUID、暂存交换、任一失败完整回滚。"""
+    import base64
+    inspect_portable_bundle(bundle)
+    if bundle.get("encrypted"):
+        if not passphrase:
+            raise RuntimeError("PASSWORD_REQUIRED")
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        try:
+            salt = base64.b64decode(bundle["salt_b64"])
+            nonce = base64.b64decode(bundle["nonce_b64"])
+            ct = base64.b64decode(bundle["ciphertext_b64"])
+            iters = int(bundle.get("iterations") or 200_000)
+        except Exception as e:
+            raise RuntimeError(f"加密账号包字段损坏：{e}")
+        if not (1_000 <= iters <= 2_000_000):
+            raise RuntimeError(f"加密账号包迭代次数异常（{iters}），已拒绝解密。")
+        key = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, iters, dklen=32)
+        try:
+            plain = AESGCM(key).decrypt(nonce, ct, PORTABLE_FORMAT.encode("ascii"))
+        except Exception:
+            raise RuntimeError("传输口令不正确，无法解密账号包。")
+        try:
+            inner = json.loads(plain.decode("utf-8"))
+        except Exception as e:
+            raise RuntimeError(f"解密后的账号包 JSON 已损坏：{e}")
+    else:
+        inner = bundle.get("payload") or {}
+
+    accts = inner.get("accounts") if isinstance(inner, dict) else None
+    if not isinstance(accts, list) or not accts:
+        raise RuntimeError("账号包中没有可导入的账号。")
+    if not all(isinstance(it, dict) for it in accts):
+        raise RuntimeError("账号包条目格式异常。")
+
+    with file_lock("switch", blocking=False) as got_lock:
+        if not got_lock:
+            raise RuntimeError("另一个切换、保存或导入导出操作正在进行中，请稍候再试。")
+
+        need_desktop = any(isinstance(it.get("desktop"), dict) and bool(it["desktop"].get("oauth_tokens")) for it in accts)
+        if not need_desktop:
+            raise RuntimeError("账号包中没有包含有效的桌面版登录快照。")
+        aes_key = _win_local_state_aes_key() if IS_WIN else None
+
+        new_cfg = copy.deepcopy(cfg)
+        swapped: list[tuple[pathlib.Path, pathlib.Path | None]] = []
+        created_cli_dirs: list[pathlib.Path] = []
+        temp_dirs: list[pathlib.Path] = []
+        results: list[dict] = []
+        uid_seen: dict[str, str] = {
+            a["account_uuid"]: a["name"] for a in new_cfg["accounts"] if a.get("account_uuid")
+        }
+        try:
+            for it in accts:
+                raw_name = str(it.get("name") or "").strip()
+                name = raw_name if re.match(r"^[A-Za-z0-9_-]{1,16}$", raw_name) else (
+                    re.sub(r"[^A-Za-z0-9_-]", "", raw_name)[:16] or f"acc{int(now()) % 10000}"
+                )
+                existing = next((x for x in new_cfg["accounts"] if x["name"] == name), None)
+                if existing and not overwrite:
+                    base = name[:13]
+                    idx = 2
+                    while any(x["name"] == f"{base}{idx}" for x in new_cfg["accounts"]):
+                        idx += 1
+                    name = f"{base}{idx}"
+                    existing = None
+
+                desk = it.get("desktop")
+                if not isinstance(desk, dict) or not desk.get("oauth_tokens"):
+                    raise RuntimeError(f"账号包中的【{it.get('label') or name}】缺少桌面版登录令牌。")
+                in_uid = str(desk.get("lastKnownAccountUuid") or it.get("account_uuid") or "").strip() or None
+                if in_uid and in_uid in uid_seen and uid_seen[in_uid] != name:
+                    raise RuntimeError(
+                        f"账号【{it.get('label') or name}】的 UUID（{in_uid[:8]}…）"
+                        f"与已有账号【{uid_seen[in_uid]}】重复。如需替换请先移除重复项或覆盖原账号。"
+                    )
+
+                acct_obj = existing or {"name": name, "label": it.get("label") or name}
+                acct_obj["label"] = it.get("label") or acct_obj.get("label") or name
+                for k in ("email", "org_name", "org_uuid"):
+                    if it.get(k):
+                        acct_obj[k] = it[k]
+                if in_uid:
+                    old_uid = acct_obj.get("account_uuid")
+                    if old_uid and old_uid in uid_seen and uid_seen[old_uid] == name:
+                        uid_seen.pop(old_uid, None)
+                    acct_obj["account_uuid"] = in_uid
+                    uid_seen[in_uid] = name
+                if not existing:
+                    new_cfg["accounts"].append(acct_obj)
+
+                d = profile_dir(name)
+                PROFILES.mkdir(parents=True, exist_ok=True)
+                stamp = f"{os.getpid()}.{time.time_ns()}"
+                tmp = d.with_name(f".{name}.imp.{stamp}")
+                old = d.with_name(f".{name}.old.{stamp}")
+                temp_dirs.append(tmp)
+                tmp.mkdir(parents=True, exist_ok=True)
+
+                oauth_out: dict = {}
+                if in_uid:
+                    oauth_out["lastKnownAccountUuid"] = in_uid
+                for k, v in (desk.get("oauth_tokens") or {}).items():
+                    if k not in TOKEN_KEYS or not isinstance(v, dict):
+                        continue
+                    mode = v.get("mode") or "v10"
+                    if mode == "raw" and v.get("raw_str"):
+                        oauth_out[k] = v["raw_str"]
+                    elif v.get("b64") and aes_key is not None:
+                        pt = base64.b64decode(v["b64"])
+                        enc = _encrypt_desktop_blob(pt, mode, aes_key)
+                        oauth_out[k] = base64.b64encode(enc).decode("ascii")
+                if not any(oauth_out.get(k) for k in TOKEN_KEYS):
+                    raise RuntimeError(f"账号【{acct_obj['label']}】未能还原出有效的桌面 OAuth 令牌。")
+                write_json(tmp / "oauth.json", oauth_out)
+
+                if isinstance(desk.get("cookies"), dict) and aes_key is not None:
+                    _import_cookies_portable(tmp / "Cookies", desk["cookies"], aes_key)
+                write_json(tmp / "meta.json", {
+                    "saved_at": now(),
+                    "account_uuid": in_uid,
+                    "imported": True,
+                })
+
+                old_bak = None
+                if d.exists():
+                    _atomic_replace(d, old)
+                    old_bak = old
+                _atomic_replace(tmp, d)
+                swapped.append((d, old_bak))
+
+                imported_cli = False
+                cli_blk = it.get("cli")
+                if import_cli and isinstance(cli_blk, dict) and isinstance(cli_blk.get("credentials"), dict):
+                    cli_dir = acct_obj.get("cli_dir") or str(CLIROOT / name)
+                    acct_obj["cli_dir"] = cli_dir
+                    cli_p = pathlib.Path(cli_dir)
+                    if not cli_p.exists():
+                        cli_p.mkdir(parents=True, exist_ok=True)
+                        created_cli_dirs.append(cli_p)
+                    write_creds(cli_dir, cli_blk["credentials"], "file")
+                    if isinstance(cli_blk.get("oauthAccount"), dict):
+                        cj_p = cli_p / ".claude.json"
+                        cj = read_json(cj_p, {}) or {}
+                        cj["oauthAccount"] = cli_blk["oauthAccount"]
+                        write_json(cj_p, cj)
+                    imported_cli = True
+
+                ph = profile_health(name, expected_uuid=in_uid)
+                results.append({
+                    "name": name,
+                    "label": acct_obj["label"],
+                    "desktop": True,
+                    "cli": imported_cli,
+                    "cookie_status": ph.get("status", "unknown"),
+                    "cookie_reason": ph.get("reason", ""),
+                    "overwritten": bool(existing),
+                })
+
+            save_config(new_cfg)
+        except Exception as e:
+            roll_errs = []
+            for d_p, old_bak in reversed(swapped):
+                try:
+                    if d_p.exists():
+                        shutil.rmtree(d_p)
+                    if old_bak and old_bak.exists():
+                        _atomic_replace(old_bak, d_p)
+                except Exception as re_err:
+                    roll_errs.append(f"{d_p.name}: {re_err}")
+            for cp in reversed(created_cli_dirs):
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(cp)
+            suffix = f"（已回滚已写入快照）" if not roll_errs else f"（部分回滚失败：{'; '.join(roll_errs)}）"
+            raise RuntimeError(f"导入失败：{e}{suffix}")
+        finally:
+            for tp in temp_dirs:
+                with contextlib.suppress(OSError):
+                    if tp.exists():
+                        shutil.rmtree(tp)
+            for _d_p, old_bak in swapped:
+                with contextlib.suppress(OSError):
+                    if old_bak and old_bak.exists():
+                        shutil.rmtree(old_bak)
+
+    cfg["accounts"] = new_cfg["accounts"]
+    log(f"imported {len(results)} portable account(s): {[r['name'] for r in results]}")
+    return results
+
+
+def _read_cli_passphrase(env_name: str | None, confirm: bool = False) -> str:
+    """安全读取 CLI 口令：禁止通过命令行明文 --password 传入，改用环境变量或交互输入（S3）。"""
+    if env_name:
+        pw = os.environ.get(env_name) or ""
+        if not pw:
+            die(f"环境变量 {env_name} 为空或未设置，无法读取口令。")
+        return pw
+    if not sys.stdin or not sys.stdin.isatty():
+        die("非交互模式下请通过 --password-env <环境变量名> 传递加密口令（禁止命令行明文 --password）。")
+    pw = getpass.getpass("请输入账号包传输口令: ")
+    if confirm:
+        pw2 = getpass.getpass("请再次输入口令确认: ")
+        if pw != pw2:
+            die("两次输入的口令不一致，已取消。")
+    return pw
+
+
+def cmd_export_account(args, cfg):
+    pw = _read_cli_passphrase(getattr(args, "password_env", None), confirm=True)
+    names = args.names or [a["name"] for a in cfg["accounts"]]
+    out_p = pathlib.Path(os.path.expanduser(args.output))
+    tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}.{time.time_ns()}")
+    try:
+        bundle = export_portable_accounts(
+            cfg,
+            names,
+            passphrase=pw,
+            include_desktop=True,
+            include_cli=False,
+            require_valid_desktop=not getattr(args, "allow_invalid", False),
+        )
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p.write_text(json.dumps(bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomic_replace(tmp_p, out_p)
+    except (RuntimeError, OSError, ValueError) as e:
+        die(f"导出账号失败：{e}")
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp_p.exists():
+                tmp_p.unlink()
+    print(f"{C['g']}✓ 已加密导出 {len(names)} 个桌面账号到 {out_p}（AES-256-GCM 口令加密）{C['r']}")
+
+
+def cmd_import_account(args, cfg):
+    p = pathlib.Path(os.path.expanduser(args.file))
+    if not p.exists():
+        die(f"找不到文件：{p}")
+    try:
+        if p.stat().st_size > 16 * 1024 * 1024:
+            die("导入文件超过 16 MB 上限，已拒绝读取。")
+        bundle = read_json(p, None)
+        meta = inspect_portable_bundle(bundle)
+    except (RuntimeError, OSError, ValueError) as e:
+        die(f"读取导入文件失败：{e}")
+    pw = _read_cli_passphrase(getattr(args, "password_env", None), confirm=False) if meta["encrypted"] else ""
+    try:
+        # S2: CLI 与 GUI 统一默认不覆盖（overwrite=False），必须显式指定 --overwrite 才覆盖同名账号
+        res = import_portable_accounts(
+            cfg,
+            bundle,
+            passphrase=pw,
+            overwrite=bool(getattr(args, "overwrite", False)),
+            import_cli=False,
+        )
+    except (RuntimeError, OSError, ValueError) as e:
+        die(f"导入账号失败：{e}")
+    for r in res:
+        st_txt = "正常" if r["cookie_status"] == "valid" else (r["cookie_reason"] or r["cookie_status"])
+        print(f"{C['g']}✓ 已导入 {r['label']} ({r['name']}){C['r']}  桌面快照:✓  状态:{st_txt}")
+
+
 def main():
-    ap = argparse.ArgumentParser(prog="cduo", description="多个 Claude 账号：桌面版一键切换 + 5h 窗口错峰预热")
+    ap = argparse.ArgumentParser(prog="cduo", description="Cduo 精简版：Claude 桌面版纯账号切换")
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd")
-    p = sub.add_parser("status", help="看各个号的额度和建议（默认命令）")
+    p = sub.add_parser("status", help="本地检测桌面账号状态（不联网）")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--cached", action="store_true", help="只读上次的状态，不联网")
-    p = sub.add_parser("switch", help="切换桌面版账号（不填名字=按规则自动选）")
+    p.add_argument("--cached", action="store_true")
+    p = sub.add_parser("switch", help="切换桌面版账号")
     p.add_argument("name", nargs="?")
-    p.add_argument("--after-turn", action="store_true", help="等当前回复结束再切")
+    p.add_argument("--after-turn", action="store_true")
     p.add_argument("--no-relaunch", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)
-    p = sub.add_parser("setup", help="设置向导（--add：已经设置过，只再加一个号）")
-    p.add_argument("--add", action="store_true", help="只再加一个号，不重新问作息时间")
-    p = sub.add_parser("add", help="添加账号（只写配置；一般用 cduo setup --add，会一并登录）")
+    p = sub.add_parser("add", help="添加桌面账号")
     p.add_argument("name")
     p.add_argument("--label")
-    p.add_argument("--cli-dir", help="复用已有的 Claude Code 配置目录")
-    p = sub.add_parser("login", help="给账号做 CLI 登录（查额度/预热用）")
+    p.add_argument("--cli-dir", help=argparse.SUPPRESS)
+    p = sub.add_parser("capture", help="严格保存桌面版当前登录为账号快照")
     p.add_argument("name")
-    p = sub.add_parser("capture", help="把桌面版当前登录保存为该账号的快照")
-    p.add_argument("name")
-    p.add_argument("--force", action="store_true")
+    p.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)
-    p = sub.add_parser("restore", help="把桌面版登录恢复到某次备份（不填=列出备份；latest=最近一次换号前）")
+    p = sub.add_parser("restore", help="列出或恢复桌面版登录备份")
     p.add_argument("name", nargs="?")
     p.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)
-    p = sub.add_parser("desktop-login", help="存好当前登录后，让桌面版以未登录状态打开（用来登录新账号）")
+    p = sub.add_parser("desktop-login", help="备份当前后以未登录状态打开 Claude 登录新账号")
     p.add_argument("name")
-    p = sub.add_parser("login-desktop", help="在桌面版登录某个号并保存（setup 没走完时补这一步）")
-    p.add_argument("name")
-    p = sub.add_parser("ping", help="立刻预热（启动该账号的 5h 窗口）")
-    p.add_argument("name")
-    p = sub.add_parser("sync", help="同步桌面版各账号的会话列表")
-    p.add_argument("--dry-run", action="store_true")
-    p = sub.add_parser("tick", help="后台调度跑一轮（launchd 每 5 分钟调用）")
-    p.add_argument("-v", "--verbose", action="store_true")
-    p = sub.add_parser("config", help="查看/修改：auto_switch off|notify|idle · switch_threshold 95 · work_hours 10:00-01:00 · prewarm_enabled on|off")
-    p.add_argument("key", nargs="?")
-    p.add_argument("value", nargs="?")
-    sub.add_parser("pin-org", help="记住并固定桌面版的主组织（如 Premium Seat）")
-    p = sub.add_parser("rename", help="改账号的显示名（菜单栏/通知里显示）")
+    p = sub.add_parser("rename", help="修改账号显示名称")
     p.add_argument("name")
     p.add_argument("label")
-    p = sub.add_parser("remove", help="不再管理某个号（桌面版登录快照挪进备份，CLI 登录保留）")
+    p = sub.add_parser("remove", help="移除桌面账号（快照归档至 ~/.cduo/removed/）")
     p.add_argument("name")
-    p.add_argument("--force", action="store_true", help="桌面版当前登录的就是它也照样移除")
-    p = sub.add_parser("agents", help="后台调度和菜单栏：install / uninstall / status / login-on / login-off")
-    p.add_argument("action", choices=["install", "uninstall", "status", "login-on", "login-off"])
-    p.add_argument("--no-menubar", action="store_true")
-    sub.add_parser("doctor", help="自检")
-    p = sub.add_parser("resume", help="续上被额度打断的任务：resume last（测试）/ next / check ID")
-    p.add_argument("action", nargs="?", default="queue")
-    p.add_argument("session", nargs="?")
-    p.add_argument("--kind", choices=["switch", "reset", "test"])
-    p.add_argument("--delay", default="5")
+    p.add_argument("--force", action="store_true")
+    p = sub.add_parser("export-account", help="加密导出可跨机迁移的桌面账号包（.json，强制 AES-256-GCM 口令加密）")
+    p.add_argument("names", nargs="*")
+    p.add_argument("-o", "--output", required=True, help="导出文件路径")
+    p.add_argument("--password-env", help="从指定环境变量读取加密口令（避免命令行泄露）")
+    p.add_argument("--allow-invalid", action="store_true", help=argparse.SUPPRESS)
+    p = sub.add_parser("import-account", help="导入跨机迁移的桌面账号包（.json，默认遇同名自动重命名）")
+    p.add_argument("file", help="导入文件路径")
+    p.add_argument("--password-env", help="从指定环境变量读取解密口令")
+    p.add_argument("--overwrite", action="store_true", help="显式覆盖同名账号（默认不覆盖，自动重命名）")
+    p.add_argument("--no-overwrite", action="store_true", help=argparse.SUPPRESS)
+    sub.add_parser("doctor", help="本地环境与快照自检")
+    p = sub.add_parser("tick", help="已停用的旧后台调度兼容入口（空操作）")
+    p.add_argument("-v", "--verbose", action="store_true")
+
+    # S05: 显式拦截已按用户要求移除的旧功能入口（保留 export-account / import-account 纯桌面账号迁移）
+    removed_cmds = ("login", "login-desktop", "ping", "sync", "pin-org", "agents", "resume",
+                    "export", "setup", "config")
+    raw_argv = sys.argv[1:]
+    if raw_argv and raw_argv[0] in removed_cmds:
+        print(f"✗ 命令 '{raw_argv[0]}' 已在精简版（{VERSION}）中移除；当前版本仅保留桌面账号切换与导出/导入功能。", file=sys.stderr)
+        sys.exit(2)
+
     args = ap.parse_args()
-    if args.cmd == "resume" and args.action not in ("next", "check", "defer", "manual", "fail", "queue"):
-        args.session, args.action = args.action, "queue"
     cfg = load_config()
-    if not cfg.get("claude_bin") or not pathlib.Path(cfg["claude_bin"]).exists():
-        cfg["claude_bin"] = find_claude_bin()
-        if cfg["claude_bin"] and CONFIG.exists():
-            save_config(cfg)
-    cmds = {"status": cmd_status, "switch": cmd_switch, "setup": cmd_setup, "add": cmd_add, "login": cmd_login,
-            "capture": cmd_capture, "desktop-login": cmd_desktop_login, "ping": cmd_ping, "sync": cmd_sync,
-            "tick": cmd_tick, "config": cmd_config, "agents": cmd_agents, "doctor": cmd_doctor,
-            "rename": cmd_rename, "pin-org": cmd_pin_org, "resume": cmd_resume, "login-desktop": cmd_login_desktop,
-            "restore": cmd_restore, "remove": cmd_remove}
+    cmds = {
+        "status": cmd_status,
+        "switch": cmd_switch,
+        "add": cmd_add,
+        "capture": cmd_capture,
+        "desktop-login": cmd_desktop_login,
+        "restore": cmd_restore,
+        "rename": cmd_rename,
+        "remove": cmd_remove,
+        "export-account": cmd_export_account,
+        "import-account": cmd_import_account,
+        "doctor": cmd_doctor,
+        "tick": cmd_tick,
+    }
     if not args.cmd:
         args = ap.parse_args(["status"])
     try:

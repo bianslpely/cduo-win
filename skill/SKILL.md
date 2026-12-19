@@ -1,28 +1,31 @@
 ---
 name: cduo
-description: 切换 Claude 桌面版账号、查看各个账号的 5 小时额度、换号出问题时恢复登录。Use when the user says "切号", "换号", "切到另一个号", "切到 <账号名>", "额度怎么样", "看下额度", "还剩多少额度", "switch account", "换号后要重新登录", "恢复换号前的登录".
+description: 切换 Claude 桌面版账号、同步各账号会话列表、查看各个账号的 5 小时额度、换号出问题时恢复登录。Use when the user says "切号", "换号", "切到另一个号", "切到 <账号名>", "同步会话", "额度怎么样", "看下额度", "还剩多少额度", "switch account", "换号后要重新登录", "恢复换号前的登录".
 ---
 
-# cduo：双账号切换 / 额度
+# cduo：多账号切换 / 会话同步 / 额度
 
-工具在 `~/.local/bin/cduo`（数据在 `~/.cduo/`）。
+工具在 `~/.local/bin/cduo`（Windows 下也支持直接运行 `cduo`，数据在 `~/.cduo/`）。
 
 ## 看额度
-运行 `~/.local/bin/cduo status`，把输出原样转述给用户（哪个号在用、各用了多少、几点重置、有没有切换建议、下一次预热时间）。
+运行 `cduo status`（若 PATH 未生效可运行 `~/.local/bin/cduo status`），把输出原样转述给用户（哪个号在用、各用了多少、几点重置、有没有切换建议、下一次预热时间）。
+
+## 同步会话
+运行 `cduo sync`，将桌面版各个账号/组织目录间的会话列表（`claude-code-sessions`）合并同步，让切号后侧边栏能看到全部历史会话。
 
 ## 切号
 1. 用户说了目标账号名就用它；没说就不带参数，cduo 会按规则（先用快到期的号）自己选。
-2. 运行 `~/.local/bin/cduo switch [名字]`。它会在后台等这一轮回复结束，然后自动重启 Claude 并换成目标账号。
+2. 运行 `cduo switch [名字]`。它会在后台等这一轮回复结束，然后自动重启 Claude、换号并同步会话。
 3. 告诉用户：Claude 十几秒后会自动重启；重启后点开原来的会话就能接着聊，上下文都在；换号后第一条消息会稍微多耗一点额度（缓存要重建）。
 4. 运行完 switch 后立刻结束本轮回复，不要再调用其他工具（否则会推迟重启）。
 
-如果 switch 报「没有换号：……」，说明 Claude 的文件结构和 cduo 认识的不一样，cduo 什么都没改。把原因转述给用户，建议运行 `~/.local/bin/cduo doctor` 看详情。
+如果 switch 报「没有换号：……」，说明 Claude 的文件结构和 cduo 认识的不一样，cduo 什么都没改。把原因转述给用户，建议运行 `cduo doctor` 看详情。
 
 ## 换号出了问题
 用户说换号后 Claude 要求重新登录、或者想回到换号前的登录：
-1. 运行 `~/.local/bin/cduo restore` 列出备份（每次换号前都会自动备份），告诉用户有哪些。
-2. 用户确认后运行 `~/.local/bin/cduo restore latest`（或用户选的那个备份名）。它会等这一轮回复结束后重启 Claude 并恢复。
+1. 运行 `cduo restore` 列出备份（每次换号前都会自动备份），告诉用户有哪些。
+2. 用户确认后运行 `cduo restore latest`（或用户选的那个备份名）。它会等这一轮回复结束后重启 Claude 并恢复。
 3. 运行完 restore 后立刻结束本轮回复，不要再调用其他工具。
 
 ## 不要在这里做的事
-`cduo setup`、`cduo desktop-login` 需要在「终端」App 里交互运行，在这里只提示用户去终端执行。
+`cduo setup`、`cduo desktop-login`、`cduo login-desktop` 需要在外部终端窗口里交互运行，在这里只提示用户去终端执行。
