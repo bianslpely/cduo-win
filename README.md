@@ -1,217 +1,175 @@
-# Cduo：多个 Claude 号轮着用，额度不浪费
+<div align="center">
 
-Cduo 是一个菜单栏小工具，适合有两个或更多 Claude 账号、主要用 **Claude 桌面版**的人。
+<img src="assets/cduo.png" width="84" alt="Cduo Logo">
 
-- **一键换号，对话不丢。** 点一下，Claude 会自动重启成另一个号（约 10 秒）。重启后点开原来的会话，就能接着聊。
-- **额度错峰刷新。** Claude 的额度每 5 小时刷新一次。Cduo 会让各个号错开开始计时：两个号错开 2.5 小时，三个号错开 1 小时 40 分，以此类推。这样隔一段时间就有一个号刷新，很少会所有号同时用完。
-- **用完自动换号，任务自动续上。** 设成「全自动」后，当前号用完就自动换到还有额度、最先刷新的那个号；如果有任务正跑到一半被额度打断，换号后 Cduo 会替你发一句「继续」。所有号都用完时，等先刷新的那个，到点自动接着跑。
+# Cduo for Windows
 
-<p align="center">
-  <img src="docs/panel-light.png" width="340" alt="Cduo 面板（浅色）">
-  <img src="docs/panel-dark.png" width="340" alt="Cduo 面板（深色）">
+**专注稳定的 Claude 桌面版多账号切换工具，支持跨机加密导出与导入**
+
+<p>
+  <strong>简体中文</strong> · <a href="./README.en.md">English</a>
 </p>
 
-## 适合谁
+<p>
+  <a href="https://github.com/bianslpely/cduo-win/releases/latest">
+    <img src="https://img.shields.io/github/v/release/bianslpely/cduo-win?label=release&color=D97757" alt="Latest Release">
+  </a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20(x64)-0078D6" alt="Platform">
+  <img src="https://img.shields.io/badge/python-3.9%2B%20(from%20source)-3776AB" alt="Python">
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/github/license/bianslpely/cduo-win?color=2DA44E" alt="License">
+  </a>
+</p>
 
-- 用 Mac（macOS 13 或更新）或 **Windows 10/11**（命令行版，支持一键切号、会话列表同步、额度查询与定时后台调度），主要在 **Claude 桌面版**里聊天、写代码；
-- 有**两个或更多 Claude 账号**，额度主要卡在「5 小时」限额上。
+</div>
 
-## Windows 桌面 App（`v0.7.1-win` 精简纯桌面切号 + 加密导出/导入版）
+> 本仓库基于 [cccignore/cduo](https://github.com/cccignore/cduo) 适配并重构 Windows 客户端。`v0.7.1-win` 采用精简纯桌面切号定位：**不包含**用量统计、5h/7d 进度环、CLI/OAuth 授权、自动切号、预热与会话同步，零联网、零 CLI 凭据耦合、零后台监控计划任务。
 
-### 安装与启动（图形化安装向导，推荐）
+<p align="center">
+  <img src="docs/win-light.png" width="420" alt="Cduo 浅色主题">
+  <img src="docs/win-dark.png" width="420" alt="Cduo 深色主题">
+</p>
 
-`0.7.1-win` 专注于稳定可靠的 **Claude 桌面版账号切换**与**跨机加密账号导出/导入**：不包含用量统计、5h/7d 进度环、CLI/OAuth 授权、自动切号、预热与会话同步，零联网、零 CLI 凭据耦合、零后台额度监控计划任务。
+---
 
-执行打包命令可生成独立程序 `dist\Cduo.exe` 以及图形化安装向导 `dist\Cduo-Setup-0.7.1.exe`：
+## 核心特性
+
+- **纯桌面版一键切号**：独立卡片 + 系统托盘快捷菜单，自动关闭 Claude 桌面版、备份当前登录态、写入目标快照、重启并二次校验实际账号身份。
+- **诚实准确的状态显示**：右上角提供纯本地只读的 **「重新检测」** 按钮（不联网、不阻塞切号），主卡片与托盘统一区分 `● 使用中`（运行中且匹配）、`当前配置`（Claude 未运行）与 `待启动确认`。
+- **稳健的并发与回滚保护**：
+  - 统一身份判定入口，拒绝重复 UUID 猜测及缺 token 误判 `already_active`；
+  - 切换、恢复、登录准备与导入导出共用非阻塞文件互斥锁（`~/.cduo/.switch.lock`）；
+  - 恢复前先校验备份 `config.json` 可读性并保护源备份不被清理，失败自动对称回滚；
+  - 工作线程未结束时禁止退出销毁运行中 `QThread`，支持单实例 `QUIT` / `SHOW` 通信协议。
+- **跨机加密导出 / 导入账号包（`.json`）**：
+  - 仅包含桌面版登录态与 `Cookies`（`cduo-account-bundle-v1`），不含 CLI 凭据与用量数据；
+  - **强制设置至少 6 位传输口令**（PBKDF2-HMAC-SHA256 200,000 次迭代 + AES-256-GCM 加密，禁止明文导出）；
+  - 导入时自动校验文件大小上限（16 MB），使用目标电脑 Claude 桌面版 `Local State` / Windows DPAPI 密钥重新封装；
+  - GUI 与 CLI 统一**默认不覆盖**（遇同名账号自动重命名），防重复 UUID 并具备失败完整回滚；
+  - 检测到 Chromium App-Bound Encryption（`v20`）密文时明确拒止并提示在目标机手动登录。
+- **安全安装与卸载**：拒绝盘符根目录、公共父目录（如 `D:\APP`）及非空无关目录；卸载仅删除 `install_manifest.json` 白名单文件，默认完整保留 `~/.cduo` 用户数据。
+
+<p align="center">
+  <img src="docs/win-export.png" width="380" alt="加密导出账号弹窗">
+  <img src="docs/win-import.png" width="420" alt="导入账号弹窗">
+</p>
+
+---
+
+## 快速安装
+
+### 方式一：下载安装包（推荐，无需 Python）
+
+前往 [Releases 页面](https://github.com/bianslpely/cduo-win/releases/latest) 下载：
+
+| 文件 | 说明 |
+|---|---|
+| **`Cduo-Setup-0.7.1.exe`** | 四步图形化安装向导（推荐：自选目录、桌面/开始菜单快捷方式、可选开机自启） |
+| **`Cduo.exe`** | 单文件便携版，双击直接运行 |
+| **`SHA256SUMS.txt`** | 用于核对下载产物完整性的 SHA-256 校验值 |
+
+静默安装到指定目录并立即启动：
 
 ```powershell
+.\Cduo-Setup-0.7.1.exe --silent --dir "D:\APP\Cduo" --launch
+```
+
+校验文件完整性：
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\Cduo-Setup-0.7.1.exe
+Get-FileHash -Algorithm SHA256 .\Cduo.exe
+```
+
+### 方式二：从源码构建
+
+环境要求：Windows 10/11 (x64)、Python 3.9+，以及构建依赖 `PyQt5`、`cryptography`、`PyInstaller`（制作图标需 `Pillow`）。
+
+```powershell
+git clone https://github.com/bianslpely/cduo-win.git
+cd cduo-win
+
+# 构建独立 Cduo.exe 与图形安装向导 Cduo-Setup-0.7.1.exe
 powershell -ExecutionPolicy Bypass -File .\build_win.ps1 -WithSetup
-```
 
-双击 `dist\Cduo-Setup-0.7.1.exe` 按四步向导完成本机安装（无需 Python 环境，默认保留 `~/.cduo` 用户数据，自动清理遗留 `CduoTick` 计划任务）；也支持静默安装：
-
-```powershell
-.\dist\Cduo-Setup-0.7.1.exe --silent --dir "D:\APP\Cduo" --launch
-```
-
-或者在源码目录运行 PowerShell 安装脚本：
-
-```powershell
+# 或直接安装到指定目录
 powershell -ExecutionPolicy Bypass -File .\install_win.ps1 -InstallDir "D:\APP\Cduo" -Launch
 ```
 
-主要特性：
-- **精简稳定界面 + 系统托盘**：暖白/深炭双主题、彩色头像徽章、右上角「重新检测」文字按钮（纯本地只读、不联网、不阻塞切号），区分 `● 使用中` / `当前配置`（未运行）/ `待启动确认`，底部 2×2 清晰布局提供「添加账号」「备份与恢复」「导入账号」「导出账号」；
-- **跨机加密导出与导入桌面账号包（`.json`）**：
-  - 导出仅包含桌面版登录态与 `Cookies`（不含 CLI 凭据与用量数据），**强制设置至少 6 位传输口令**（PBKDF2-HMAC-SHA256 200k + AES-256-GCM 加密，禁止明文导出）；单张卡片 `⋯` 菜单也支持直出「导出此账号 (.json)…」；
-  - 导入时自动识别加密包并校验文件大小上限（16 MB），使用目标电脑 Claude 桌面版的 `Local State` / Windows DPAPI 密钥重新封装；**GUI 与 CLI 统一默认自动重命名（不覆盖现有账号）**，防重复 UUID 并具备暂存交换与失败完整回滚；
-  - CLI 入口仅开放 `export-account` 与 `import-account`（通过 `--password-env <环境变量>` 或交互式隐藏输入读取口令，禁止命令行明文 `--password`）；
-- **严格身份校验与回滚保护**：统一身份判定入口（拒绝重复 UUID 猜测与缺 token 误判 `already_active`），切换/恢复/登录准备均受统一文件互斥锁保护；恢复前校验备份 JSON 可读性并保护源备份不被清理，启动后二次核对实际 UUID 与登录态，中途失败自动对称回滚；
-- **安全安装与卸载**：拒绝盘符根目录、公共父目录（如 `D:\APP`）及非空无关目录；基于 `install_manifest.json` 白名单与 UTF-8 BOM `uninstall.ps1` 卸载，默认保留 `~/.cduo` 用户数据。
-- **卸载**：在 Windows「设置 → 应用 → 已安装的应用」中直接卸载 Cduo，或运行安装目录下的 `uninstall.ps1`（仅删除白名单文件，默认保留 `~/.cduo`）。
+---
 
-### 方式二：命令行与 Claude Skill（可选）
+## 使用指南
 
-要求：Windows 10/11 + Python 3.9 及以上（仅使用标准库，无需安装第三方依赖）。
+### 1. 添加账号与切换
 
-**1. 安装命令行与 Skill：** 在仓库目录下打开 PowerShell 运行：
+1. 先在 Claude 桌面版登录第一个账号，打开 Cduo 点击 **「添加账号」** 并勾选保存当前登录快照。
+2. 再次点击 **「添加账号」**，使用 **「桌面登录向导」**（Cduo 会先备份当前账号，再以未登录状态打开 Claude 官方登录页），登录第二个账号并保存快照。
+3. 之后直接点击卡片上的 **「切换到此号」**，或右键系统托盘图标快速切换。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
+> **提示**：换号请一律通过 Cduo，不要在 Claude 窗口内手动点击「退出登录」，否则服务端可能会使旧会话失效。
 
-脚本会把核心复制到 `%USERPROFILE%\.cduo\app\cduo`，在 `%USERPROFILE%\.local\bin` 生成 `cduo.cmd`（PowerShell/CMD）和 `cduo`（Git Bash / Claude Code），并自动把该目录加入用户 `PATH`、安装 Claude Skill。
+### 2. 导出与导入账号（跨电脑迁移）
 
-**2. 自检与配置账号：** 新开一个终端窗口运行：
+- **导出**：点击底部 **「导出账号」**（或卡片右上角 `⋯ → 导出此账号 (.json)…`），勾选快照正常的账号，设置**至少 6 位传输口令**并保存 `.json` 文件。
+- **分享**：发送加密后的 `.json` 文件，并通过其他渠道单独告知口令。
+- **导入**：目标电脑需**先至少启动一次 Claude 桌面版**（用于初始化 `Local State`），随后在 Cduo 中点击 **「导入账号」**，选择 `.json` 并输入口令即可。默认遇到同名账号自动重命名，不覆盖现有账号。
+
+### 3. 命令行（可选）
+
+打包版可通过 `Cduo.exe --cli <子命令>` 调用，源码环境直接运行 `python cduo <子命令>`。`v0.7.1-win` 仅保留以下命令：
 
 ```powershell
-cduo doctor            # 检查桌面版数据目录、Cookies 路径、版本与环境
-cduo setup             # 交互式添加账号并保存各账号桌面版登录快照
+cduo status [--json] [--cached]               # 本地检测桌面账号状态（不联网）
+cduo switch [name] [--no-relaunch]            # 切换桌面版账号
+cduo add <name> [--label "显示名"]             # 添加桌面账号
+cduo capture <name>                           # 严格校验并保存当前桌面登录快照
+cduo desktop-login <name>                     # 备份当前后打开 Claude 官方登录页
+cduo restore [name|latest]                    # 列出或恢复桌面登录备份
+cduo rename <name> <label>                    # 修改账号显示名称
+cduo remove <name> [--force]                  # 移除账号（快照归档至 ~/.cduo/removed/）
+cduo doctor                                   # 本地环境与快照健康自检
+
+# 加密导出 / 导入（禁止命令行明文 --password，请使用环境变量或交互隐藏输入）
+$env:CDUO_PASS = "your-passphrase"
+cduo export-account [names...] -o accounts.json --password-env CDUO_PASS
+cduo import-account accounts.json --password-env CDUO_PASS [--overwrite]
 ```
 
-**3. 切号与会话同步：**
+已按精简范围停用的旧命令（调用将直接返回退出码 `2`）：`login`、`login-desktop`、`ping`、`sync`、`pin-org`、`agents`、`resume`、`export`、`setup`、`config`。
+
+---
+
+## 升级与卸载
+
+- **从 `0.7.0-win` 升级**：直接运行 `Cduo-Setup-0.7.1.exe`，安装器会通过单实例 `QUIT` 协议优雅退出旧版，自动保留 `~/.cduo` 数据。
+- **从 `0.6.0-win` 或更早版本升级**：旧版 `uninstall.ps1` 含强杀与延迟整目录删除逻辑，请先从托盘右键退出旧版并确认 `~/.cduo` 完好后再安装新版；新安装器会自动检查并清理遗留 `CduoTick` 计划任务。
+- **卸载**：前往 Windows **「设置 → 应用 → 已安装的应用」** 卸载 Cduo，或运行安装目录下的 `uninstall.ps1`。卸载脚本使用白名单、`-LiteralPath` 与 UTF-8 BOM 编码，默认保留 `~/.cduo` 用户数据。
+
+---
+
+## 兼容说明与目录结构
+
+- 自动识别 MSIX 版（`%LOCALAPPDATA%\Claude-Data\claude_*`）、旧版 MSIX 以及传统安装（`%APPDATA%\Claude`）的数据目录，并兼容 `Network\Cookies` 与根目录 `Cookies`。
+- 精确区分桌面版 `claude.exe` 与终端/内置 `claude-code` CLI 子进程，切号不会误杀 CLI。
+- 用户数据全部保存在 `%USERPROFILE%\.cduo\`（`config.json`、`desktop\`、`backup\`、`removed\`、`logs\`）。
+- 若要运行仓库测试套件：
 
 ```powershell
-cduo status            # 查看各账号 5 小时额度与切换建议
-cduo switch [名字]     # 切换桌面版账号（自动关闭/重启 Claude 并同步会话）
-cduo sync              # 手动同步各账号/组织目录间的桌面版会话列表（--dry-run 可预览）
-cduo restore           # 查看或恢复切号前的登录备份（cduo restore latest）
-cduo agents install    # 安装 Windows 计划任务（CduoTick，每 5 分钟后台查额度与同步会话）
+python tests/test_core.py
+python tests/test_multi.py
+python tests/test_resume.py
+python tests/test_windows.py
+python tests/test_gui_contracts.py
 ```
 
-Windows 适配说明：
-- 自动识别 MSIX 版（`%LOCALAPPDATA%\Claude-Data\claude_*`）、旧版 MSIX 以及传统安装（`%APPDATA%\Claude`）的数据目录，并兼容 `Network\Cookies` 与根目录 `Cookies`；
-- Windows 下 Claude 桌面版运行时会独占锁定 `Network\Cookies`，`cduo` 会在关闭桌面版后自动完成 Cookies 校验、登录备份与组织 Cookie 学习；
-- 仅使用精确 PID 关闭桌面版进程，不会误杀终端里的独立或内置 `claude` CLI；
-- 依赖 macOS 辅助功能模拟按键的「自动续上输入」功能暂仅限 macOS；核心的切号、本地会话同步、图形面板、系统托盘、错峰预热、备份恢复与后台计划任务均已在 Windows 完整支持。
+---
 
-## macOS 安装
+## 致谢与免责声明
 
-**1. 先装苹果的命令行工具**（装过可跳过，用于编译菜单栏小程序）。打开「终端」App，运行：
+- **上游项目**：感谢 [cccignore/cduo](https://github.com/cccignore/cduo) 提供原始设计与 macOS 版本实现（仓库内仍保留上游 macOS 脚本供参考）。
+- **隐私与安全**：Cduo 为个人开源工具，与 Anthropic 无官方关联。程序仅在本机读写文件，不联网、不上传任何数据。请仅用于管理你本人合法拥有的账号，并妥善保管加密导出包及传输口令。
+- **稳定性提示**：Claude Desktop 大版本更新可能调整本地存储结构；Cduo 在每次切换前会检查文件结构并自动备份，若遇到异常可通过「备份与恢复」回退。
 
-```bash
-xcode-select --install
-```
+## 许可证
 
-**2. 下载并安装 Cduo：**
-
-```bash
-git clone https://github.com/cccignore/cduo.git ~/cduo && bash ~/cduo/install.sh
-```
-
-装好后，屏幕右上角会出现 Cduo 的图标。第一次用：点它 →「开始设置」，在弹出的终端窗口里按提示操作：
-1. 填你一般几点开始用、几点收工。
-2. 每个号各在浏览器里授权一次（先加两个，之后向导会问你还要不要再加）。
-3. 在 Claude 里把其余几个号各登录一次。
-
-每个号大约两三分钟。**过程中 Claude 会重启几次，期间不要点 Claude 里的「退出登录」。**
-
-以后想再加一个号：菜单栏 ⚙︎ →「账号」→「添加账号」，或者运行 `cduo setup --add`。不再用某个号：`cduo remove 名字`。
-
-第一次换号时，macOS 会询问两件事，都选「允许」：
-- 是否允许 Cduo 发通知；
-- 是否允许控制 Claude。
-
-如果要用「自动续上被打断的任务」，还要在「系统设置 → 隐私与安全性 → 辅助功能」里打开 Cduo（设置页有「去授权」按钮）。Cduo 只用这个权限做一件事：打开被打断的会话，粘贴一句续上的话，按回车。
-
-**以后升级：**
-
-```bash
-cd ~/cduo && git pull && bash install.sh
-```
-
-升级时，只要菜单栏程序本身没变（大部分升级只改命令行核心），安装脚本就不会动 `Cduo.app`，辅助功能授权一直有效。菜单栏程序有更新时，安装脚本会提示你把这个开关关掉再打开一次。
-
-**升级后不用重新授权（可选）：** macOS 的授权认的是 App 的签名。默认用的是临时签名，App 一变授权就失效。想以后都不用重新授权，可以建一个本机自用的代码签名证书：打开「钥匙串访问」→ 菜单「钥匙串访问 → 证书助理 → 创建证书…」，名称填 `Cduo Local`，身份类型选「自签名根证书」，证书类型选「代码签名」。然后运行：
-
-```bash
-echo 'Cduo Local' > ~/.cduo/sign-identity && bash ~/cduo/install.sh
-```
-
-之后重新授权最后一次，以后升级就都不用了。
-
-## 菜单栏怎么看
-
-菜单栏上是**每个号一个小圆环**（号多时最多画 5 个，正在用的号一定在里面）加一个百分比：
-- 每个圆环代表一个号，圆弧越长表示用得越多，中间有实心点的是 Claude 桌面版正在用的号；
-- 百分比是当前这个号在本轮 5 小时里已经用掉的额度；
-- 后面出现橙色小点，说明 Cduo 建议你换号。
-
-**点一下打开面板：**
-- 每个号**一张卡片，两张一行**：圆环仪表、刷新时间、「切换」按钮。被推荐的号会标「推荐」，按钮变成橙色。超过 4 个号时卡片区域可以上下滚动，正在用的号排在最前面。
-- **建议条**：为什么该换、所有号都用完时几点恢复。
-- **接下来**：最近几次额度刷新或开始计时的时间。
-- 右上角 ⟳ 刷新额度，⚙︎ 打开设置。
-
-**设置页：**
-- **切换方式**：
-  - 手动：只显示额度；
-  - 提醒我：该换号时发通知，点「切换」即可（可以设「用到多少算快用完」：80 / 90 / 95%）；
-  - 全自动：用完才换号，一点不浪费；
-- **自动续上被打断的任务**（默认开）；
-- 切换前确认；
-- **自动提前计时**的开关，以及开始用、收工的时间；
-- **固定组织**：如果你的号属于多个组织（比如学校的 Premium Seat 和另一个组织），换号后总是进入同一个；
-- 账号显示名（直接改，回车保存）、让某个号立刻开始计时、添加账号；
-- 开机启动、同步会话、自检、设置向导、日志、退出。
-
-也可以在 Claude 的对话里直接说「切号」或「看下额度」。
-
-## 规则（想了解原理再看）
-
-- **自动提前计时**：所有号都没在计时，就让当前在用的号先开始。最近开始的那个号已经计时「5 小时 ÷ 号数」（两个号就是 2.5 小时），就让下一个空闲的号开始。之后哪个号一刷新，就在合适的时间再让它开始。每次只发一条极小的消息（约 3k token），只在你设定的时段内进行。
-- **该用哪个号**：在还有额度的号里，先用快刷新的那个，因为没有周限额，没用完的额度到点就作废了。不带名字的 `cduo switch` 也按这个规则挑。
-- **什么时候换**：
-  - 全自动：当前号**用完**才换（不在 95% 时提前换，剩下的额度也不浪费）。换之前会等 Claude 这一轮回复结束，并等你 30 秒没碰键盘鼠标，免得在你打字时把 App 重启掉。另一个号还剩很多、又快刷新时，只在桌面版的会话 1 小时没动静、而且你 10 分钟没碰电脑时才顺手换过去（那时缓存反正过期了，换号不多花额度）。
-  - 判断「Claude 还在忙」只看桌面版自己的会话（含子任务），终端里一直在跑的 `claude` 不会挡住换号。
-  - 提醒我：到了你设的阈值就发通知；另一个号还剩 25% 以上、而且 90 分钟内就要刷新，也会建议先去用掉它。
-- **什么时候自动续上**：只有任务**正在跑、被额度打断**时才续上，也就是会话的最后一条记录就是「额度用完」的报错，之后你没再发过消息。你自己停掉的、空闲的、正常换号的会话都不会动。续上时 Cduo 等你一段时间没碰键盘鼠标，再打开那个会话发一句话。如果窗口标题显示打开的不是这个会话，就不发。发出后会去会话记录里核对：没对上就**不再自动重试**（免得重复发、发错地方），改为发一条通知，点开后粘贴发送即可；如果发现这句话进了别的会话，通知里会告诉你是哪个。
-- **所有号都用完**：记住被打断的任务。哪个号先刷新，就在刷新后自动换过去（或留在原号）并续上。
-- **刷新时间**以官方接口返回的为准。窗口开始时间会往下取整，比如 18:33 开始，23:30 就刷新。
-
-## 命令行（可选）
-
-```bash
-cduo                       # 看额度
-cduo switch [名字]          # 换号（不带名字：换到还有额度、最先刷新的号）
-cduo setup --add           # 再加一个号
-cduo remove 名字            # 不再管理某个号
-cduo config auto_switch off|notify|idle   # idle = 全自动
-cduo config auto_resume on|off             # 被额度打断的任务是否自动续上
-cduo resume test           # 测试自动续上：往你最新建的会话里发一句无害的测试消息
-cduo config work_hours 10:00-01:00
-cduo rename neu1 学校号
-cduo doctor                # 自检（含 Claude 版本、文件结构检查、备份数量）
-cduo restore               # 列出桌面版登录备份
-cduo restore latest        # 恢复到最近一次换号前的登录
-```
-
-## 注意
-
-- **不要用 Claude 里的「退出登录」来换号**，换号一律用 Cduo。
-- 换号后第一条消息会多耗一点额度，因为缓存要重建。对话很长时，可以先 `/compact` 再换。
-- 换号要重启 Claude（约 10 秒），所有会话都会暂停一下。
-- 某个号桌面版很久不用，登录可能过期。到时菜单里会提示，点一下重新登录就行。
-- 定时任务、已发布的 Artifact、连接器，仍然只属于创建它们的那个号。
-- Cduo 依赖 Claude 桌面版没有公开的文件结构，Claude 大版本更新后可能失效。为此：
-  - 每次换号前先检查文件结构，不认识就不换号，一个文件都不动（`cduo doctor` 能看到原因）；
-  - 每次换号前都会备份到 `~/.cduo/backup/`。换号写到一半出错会自动恢复；万一换完要求重新登录，运行 `cduo restore latest` 回到换号前；
-  - Claude 更新后第一次换号，通知里会提醒你有这个恢复办法。
-- 这些号都要是你自己的。按规则轮换使用多个号属于灰色地带，号越多越是如此，请你自己判断。
-- Cduo 是个人做的小工具，和 Anthropic 没有关系，也不是官方产品。只在本机读写文件，只连 Anthropic 自己的接口（查额度、刷新登录、发预热消息），不会把数据发到别处。
-
-## 常见问题
-
-- **提示「过程中要重启 Claude，不能在 Claude 里面运行」**：你是在 Claude 自己的终端面板或对话里运行的 `cduo setup`。设置时要重启 Claude，会把它自己也关掉，所以 Cduo 会自动在 macOS 的「终端」App 里打开设置向导，切到那个窗口继续就行。
-- **终端里提示 `command not found: cduo`**：新开一个终端窗口再试（安装时已把 `~/.local/bin` 加进 PATH）；或者直接点菜单栏 Cduo →「开始设置」。
-
-## 卸载
-
-```bash
-cduo agents uninstall
-rm -rf /Applications/Cduo.app ~/.cduo ~/.local/bin/cduo ~/.claude/skills/cduo ~/cduo
-```
-
-## 许可
-
-MIT
+[MIT](./LICENSE)
